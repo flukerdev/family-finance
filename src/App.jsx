@@ -8,6 +8,7 @@ import CloseView from './components/CloseView';
 import PlaidLink from './components/PlaidLink';
 import AccountMappingUI from './components/AccountMappingUI';
 import FlowView from './components/FlowView';
+import SimpleView from './components/SimpleView';
 import { upcoming, advance, CADENCES } from './flow';
 
 // ─── Flip ────────────────────────────────────────────────────────────────────
@@ -125,6 +126,7 @@ function Auth({ theme, s }) {
 // ─── Shell: data + navigation ────────────────────────────────────────────────
 function Shell({ theme, s, session, themeMode, setThemeMode }) {
   const [view, setView] = useState('home');
+  const [simple, setSimple] = useState(true);   // Flip always opens to the one simple screen; "More" shows the full app
   const [closeCard, setCloseCard] = useState(null);
   const cached = useMemo(readCache, []);
   const [config, setConfig] = useState(cached.config || null);
@@ -210,9 +212,21 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
   const props = { loadError, theme, s, session, config, setConfig, cards, items, snapshot, summaries, owed, syncing, loaded, lastSynced, personNames, bucketLabel, bucketColor, flowLines, loadFlow,
     refreshAll, loadConfig, loadCards, loadItems, loadOwed, showToast, setView, setCloseCard, themeMode, setThemeMode };
 
+  if (simple) return (
+    <div style={{ minHeight: '100vh', background: theme.bg, color: theme.text, fontFamily: 'Inter, system-ui, sans-serif' }}>
+      <div style={{ maxWidth: 560, margin: '0 auto' }}>
+        <SimpleView theme={theme} s={s} cards={cards} summaries={summaries} loaded={loaded} authFetch={authFetch} apiUrl={API_URL}
+          bucketLabel={bucketLabel} bucketColor={bucketColor} reloadCard={c => loadSummaries([c])}
+          onMore={() => { setView('home'); setSimple(false); }} />
+        {loadError && <div style={{ ...s.note, margin: '0 1.1rem', color: theme.danger }}>Couldn't reach Flip. Showing the last saved numbers. <button style={s.linkBtn} onClick={() => refreshAll(false)}>Try again</button></div>}
+      </div>
+    </div>
+  );
+
   return (
     <div style={{ minHeight: '100vh', background: theme.bg, color: theme.text, fontFamily: 'Inter, system-ui, sans-serif' }}>
       <div style={{ maxWidth: 560, margin: '0 auto', padding: '0 0 6rem' }}>
+        <button onClick={() => { setSimple(true); loadSummaries(cards); }} style={{ ...s.linkBtn, padding: 'calc(0.5rem + env(safe-area-inset-top)) 1rem 0' }}>‹ Simple view</button>
         {view === 'home' && <Home {...props} />}
         {view === 'close' && (
           <CloseView theme={theme} authFetch={authFetch} apiUrl={API_URL} creditCards={cards} initialCardId={closeCard}
