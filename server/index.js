@@ -72,7 +72,7 @@ app.use(express.json());
 // General limiter: 100 requests per 15 minutes per IP
 const generalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 100,
+  max: 400,   // one app open is ~10 calls and a card review adds one per charge; 100 locked Flip out
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: 'Too many requests, please try again later' },

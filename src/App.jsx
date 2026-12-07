@@ -1,5 +1,6 @@
-import { useState, useEffect, useMemo, useCallback } from 'react';
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { createClient } from '@supabase/supabase-js';
+import { processLock } from '@supabase/auth-js';
 import { themes, cardColor } from './theme';
 import { API_URL } from './api';
 import Privacy from './Privacy';
@@ -21,13 +22,29 @@ if (MISSING_ENV.length) {
     <h2 style="margin:0 0 .5rem">Flip is not configured</h2><p>Missing: <code>${MISSING_ENV.join('</code>, <code>')}</code>. Add them in Vercel → Settings → Environment Variables and redeploy.</p></div>`;
   throw new Error(`Missing env: ${MISSING_ENV.join(', ')}`);
 }
-const supabase = createClient(supabaseUrl, supabaseKey);
+// Every network call gets a deadline, so a stalled request on a flaky phone
+// connection fails fast instead of leaving the screen loading forever.
+const timedFetch = (url, options = {}, ms = 15000) => {
+  if (options.signal || typeof AbortSignal === 'undefined' || !AbortSignal.timeout) return fetch(url, options);
+  return fetch(url, { ...options, signal: AbortSignal.timeout(ms) });
+};
+// processLock instead of the browser-wide navigator.locks default: on iPhone a
+// home-screen app that iOS froze mid token-refresh can leave that lock held
+// forever, and every later getSession() then waits on it (the endless Loading).
+const supabase = createClient(supabaseUrl, supabaseKey, {
+  auth: { lock: processLock },
+  global: { fetch: (url, options) => timedFetch(url, options) },
+});
+const withTimeout = (promise, ms, label) => Promise.race([
+  promise,
+  new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out`)), ms)),
+]);
 
 const authFetch = async (url, options = {}) => {
-  const { data: { session } } = await supabase.auth.getSession();
+  const { data: { session } } = await withTimeout(supabase.auth.getSession(), 10000, 'Sign-in check');
   const headers = { ...(options.headers || {}) };
   if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`;
-  return fetch(url, { ...options, headers });
+  return timedFetch(url, { ...options, headers }, /sync_/.test(url) ? 60000 : 20000);
 };
 
 const fmt = n => (Number(n) || 0).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
@@ -57,11 +74,11 @@ export default function App() {
 
   const [session, setSession] = useState(undefined);
   useEffect(() => {
-    supabase.auth.getSession().then(async ({ data }) => {
+    withTimeout(supabase.auth.getSession(), 10000, 'Sign-in check').then(async ({ data }) => {
       let at = 0; try { at = Number(localStorage.getItem(UNLOCK_KEY)) || 0; } catch {}
       if (data.session && Date.now() - at > UNLOCK_DAYS * 864e5) { clearCache(); await supabase.auth.signOut(); return setSession(null); }
       setSession(data.session || null);
-    });
+    }).catch(e => { console.error(e); setSession(null); });   // never strand the app on Loading
     const { data: sub } = supabase.auth.onAuthStateChange((_e, sess) => setSession(sess || null));
     return () => sub.subscription.unsubscribe();
   }, []);
@@ -129,7 +146,11 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
     const { data } = await supabase.from('app_config').select('*').order('created_at', { ascending: false }).limit(1).maybeSingle();
     setConfig(data || {});
   }, []);
-  const loadCards = useCallback(async () => { const r = await authFetch(`${API_URL}/api/credit-cards`); const j = await r.json(); setCards(j.credit_cards || []); return j.credit_cards || []; }, []);
+  const loadCards = useCallback(async () => {
+    const r = await authFetch(`${API_URL}/api/credit-cards`); const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `Cards failed (${r.status})`);
+    setCards(j.credit_cards || []); return j.credit_cards || [];
+  }, []);
   const loadItems = useCallback(async () => { const { data } = await supabase.from('plaid_items').select('item_id, institution_name, last_synced'); setItems(data || []); }, []);
   const loadSnapshot = useCallback(async () => {
     const { data } = await supabase.from('balance_snapshots').select('buckets, cards, created_at').order('created_at', { ascending: false }).limit(1).maybeSingle();
@@ -140,41 +161,53 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
     await Promise.all((cardList || cards).map(async c => {
       try { const r = await authFetch(`${API_URL}/api/payoff/${c.card_id}`); const j = await r.json(); if (r.ok) out[c.card_id] = j; } catch {}
     }));
-    setSummaries(out);
+    setSummaries(prev => ({ ...prev, ...out }));
   }, [cards]);
   const loadFlow = useCallback(async () => { const { data } = await supabase.from('flow_lines').select('*'); setFlowLines(data || []); }, []);
-  const loadOwed = useCallback(async () => { try { const r = await authFetch(`${API_URL}/api/payoff/reimbursements`); setOwed(await r.json()); } catch {} }, []);
+  const loadOwed = useCallback(async () => { try { const r = await authFetch(`${API_URL}/api/payoff/reimbursements`); if (r.ok) setOwed(await r.json()); } catch {} }, []);
 
+  // Returns true when the banks actually sent something new (not throttled).
   const sync = useCallback(async (force = false) => {
     setSyncing(true);
     try {
-      await Promise.all([
+      const rs = await Promise.all([
         authFetch(`${API_URL}/api/sync_transactions${force ? '?force=true' : ''}`, { method: 'POST' }),
         authFetch(`${API_URL}/api/sync_balances${force ? '?force=true' : ''}`, { method: 'POST' }),
       ]);
-    } catch (e) { console.error(e); }
+      const js = await Promise.all(rs.map(r => r.json().catch(() => ({}))));
+      return force || js.some(j => j && !j.skipped);
+    } catch (e) { console.error(e); return false; }
     finally { setSyncing(false); }
   }, []);
 
+  const [loadError, setLoadError] = useState('');
   const refreshAll = useCallback(async (force = false) => {
-    const c0 = await loadCards();
-    await Promise.all([loadItems(), loadSnapshot(), loadSummaries(c0), loadOwed(), loadFlow()]);   // paint what we have
+    setLoadError('');
+    try {
+      // Database reads all at once; card summaries start as soon as the card list arrives.
+      const cardsP = loadCards();
+      await Promise.all([cardsP, loadItems(), loadSnapshot(), loadOwed(), loadFlow(), cardsP.then(c => loadSummaries(c))]);
+    } catch (e) { console.error(e); setLoadError(e.message || 'Could not load'); }
     setLoaded(true);
-    await sync(force);                                                                 // then talk to Plaid
-    const c = await loadCards();
-    await Promise.all([loadItems(), loadSnapshot(), loadSummaries(c), loadOwed()]);
-  }, [sync, loadCards, loadItems, loadSnapshot, loadSummaries, loadOwed]);
+    const changed = await sync(force);                                                 // then talk to Plaid, in the background
+    if (!changed) return;                                                              // throttled: nothing new, skip the re-read
+    try {
+      const c = await loadCards();
+      await Promise.all([loadItems(), loadSnapshot(), loadSummaries(c), loadOwed()]);
+    } catch (e) { console.error(e); }
+  }, [sync, loadCards, loadItems, loadSnapshot, loadSummaries, loadOwed, loadFlow]);
 
-  useEffect(() => { loadConfig(); refreshAll(false).finally(() => setLoaded(true)); }, []);
+  useEffect(() => { loadConfig().catch(console.error); refreshAll(false); }, []);
   // Save what's on screen so the next open paints instantly.
   useEffect(() => { if (cards.length) writeCache({ config, cards, items, snapshot, summaries, owed, flowLines }); }, [config, cards, items, snapshot, summaries, owed, flowLines]);
   // Coming back to Home after a payoff or a mapping change: re-read local state, no Plaid call.
-  useEffect(() => { if (view === 'home' && cards.length) { loadSummaries(cards); loadOwed(); loadSnapshot(); loadFlow(); } }, [view]);
+  const firstView = useRef(true);   // the first Home paint is handled by refreshAll above
+  useEffect(() => { if (firstView.current) { firstView.current = false; return; } if (view === 'home' && cards.length) { loadSummaries(cards); loadOwed(); loadSnapshot(); loadFlow(); } }, [view]);
 
   const showToast = (t) => { setToast(t); setTimeout(() => setToast(''), 2500); };
   const lastSynced = items.reduce((m, i) => i.last_synced && (!m || i.last_synced > m) ? i.last_synced : m, null);
 
-  const props = { theme, s, session, config, setConfig, cards, items, snapshot, summaries, owed, syncing, loaded, lastSynced, personNames, bucketLabel, bucketColor, flowLines, loadFlow,
+  const props = { loadError, theme, s, session, config, setConfig, cards, items, snapshot, summaries, owed, syncing, loaded, lastSynced, personNames, bucketLabel, bucketColor, flowLines, loadFlow,
     refreshAll, loadConfig, loadCards, loadItems, loadOwed, showToast, setView, setCloseCard, themeMode, setThemeMode };
 
   return (
@@ -204,7 +237,7 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
 }
 
 // ─── Home ────────────────────────────────────────────────────────────────────
-function Home({ theme, s, cards, snapshot, summaries, owed, syncing, lastSynced, bucketLabel, bucketColor, refreshAll, setView, setCloseCard, loaded, flowLines, loadFlow, showToast }) {
+function Home({ loadError, theme, s, cards, snapshot, summaries, owed, syncing, lastSynced, bucketLabel, bucketColor, refreshAll, setView, setCloseCard, loaded, flowLines, loadFlow, showToast }) {
   const soon = upcoming(flowLines || []);
   const markPaid = async (l) => {
     const next = advance(l.next_due, l.cadence);
@@ -225,9 +258,16 @@ function Home({ theme, s, cards, snapshot, summaries, owed, syncing, lastSynced,
         </div>
       )}
 
+      {loadError && (
+        <div style={{ ...s.card, borderColor: theme.danger }}>
+          <div style={{ fontWeight: 600, marginBottom: 4 }}>Couldn't reach Flip's server</div>
+          <div style={{ fontSize: '0.8rem', color: theme.textMuted, marginBottom: 8 }}>{loadError}. Showing the last numbers saved on this phone.</div>
+          <button style={s.secondaryBtn} onClick={() => refreshAll(false)}>Try again</button>
+        </div>
+      )}
       <div style={s.label}>Cards</div>
       {!loaded && cards.length === 0 && [0, 1].map(i => <div key={i} style={{ ...s.card, height: 62 }} className="shimmer" />)}
-      {loaded && cards.length === 0 && <div style={s.card}><div style={{ color: theme.textMuted }}>No cards yet. Add one in Settings.</div></div>}
+      {loaded && !loadError && cards.length === 0 && <div style={s.card}><div style={{ color: theme.textMuted }}>No cards yet. Add one in Settings.</div></div>}
       {byDue.map(c => {
         const sm = summaries[c.card_id]; const rd = sm?.readiness; const paid = !!sm?.completed; const unlinked = sm && sm.linked === false;
         const tone = unlinked ? theme.textDimmed : paid ? theme.success : !rd || rd.after_payment == null ? theme.textMuted : rd.short ? theme.danger : rd.below_cushion ? theme.warning : theme.success;
