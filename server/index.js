@@ -206,8 +206,20 @@ app.post('/api/unlock', strictLimiter, async (req, res) => {
     res.json({ access_token: data.session.access_token, refresh_token: data.session.refresh_token });
   } catch (e) {
     console.error('unlock failed:', e.message);
-    res.status(500).json({ error: 'Could not unlock. Check the server logs.' });
+    const asleep = /fetch failed|ENOTFOUND|ECONNREFUSED/.test(`${e.message} ${e.cause?.code || ''}`);
+    res.status(asleep ? 503 : 500).json({ error: asleep
+      ? "Flip's database is asleep. Open supabase.com, pick the Flip project and hit Restore, then try again in a few minutes."
+      : 'Could not unlock. Check the server logs.' });
   }
+});
+
+// ─── Keep-alive: Supabase free projects pause after 7 days with no traffic ───
+// A Vercel cron (vercel.json) calls this once a day so the database never falls asleep.
+app.get('/api/keepalive', async (req, res) => {
+  if (process.env.CRON_SECRET && req.headers.authorization !== `Bearer ${process.env.CRON_SECRET}`) return res.status(401).end();
+  if (!supabaseAdmin) return res.status(500).json({ ok: false });
+  const { error } = await supabaseAdmin.from('app_config').select('id', { head: true, count: 'exact' });
+  res.status(error ? 503 : 200).json({ ok: !error, error: error?.message });
 });
 
 // Apply auth middleware to all /api routes
