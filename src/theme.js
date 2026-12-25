@@ -7,23 +7,18 @@ export const themes = {
     border: '#2A3038',
     text: '#E8ECF1',
     textMuted: '#A3ADBA',
-    textDimmed: '#6B7684',
     accent: '#8FB8DE',        // powder blue
     onAccent: '#0F1115',
     success: '#5FB58A',
     danger: '#E07A7A',
     warning: '#D9A75B',
-    // Buckets
     // Buckets: five hues that read apart at a glance
     give: '#B4A7E5', save: '#6CC29A', live: '#8FB8DE',
-    mat: '#3FB8AF', mara: '#E8A0B4',
+    mat: '#3FB8AF', mara: '#E8A0B4', venmo: '#3D95CE',
     // Cards
     cardGold: '#E0B55A', cardBlue: '#4C8DF5', cardPink: '#F06DA8',
     dangerBg: 'rgba(224, 122, 122, 0.14)',
-    successBg: 'rgba(95, 181, 138, 0.14)',
-    accentBg: 'rgba(143, 184, 222, 0.14)',
     dangerLight: '#F0A3A3',
-    successLight: '#9ADBB8',
   },
   light: {
     bg: '#F6F8FB',
@@ -32,24 +27,18 @@ export const themes = {
     border: '#DCE3EC',
     text: '#121820',
     textMuted: '#5B6673',
-    textDimmed: '#98A3B1',
-    accent: '#3F84CC',        // powder blue, deepened for contrast on white
+    accent: '#2B6CB3',        // powder blue, deepened until text reads at 4.5:1
     onAccent: '#FFFFFF',
-    success: '#2E9E6B',
-    danger: '#D2544F',
-    warning: '#C58A1F',
+    success: '#1D7A50',
+    danger: '#BE3A35',
+    warning: '#8F5F00',
     give: '#7C6BC9', save: '#2E9E6B', live: '#3F84CC',
-    mat: '#15938A', mara: '#C4607F',
+    mat: '#15938A', mara: '#C4607F', venmo: '#3D95CE',
     cardGold: '#B8860B', cardBlue: '#2A6BD6', cardPink: '#D1458A',
     dangerBg: 'rgba(210, 84, 79, 0.10)',
-    successBg: 'rgba(46, 158, 107, 0.10)',
-    accentBg: 'rgba(63, 132, 204, 0.10)',
     dangerLight: '#B4443F',
-    successLight: '#237D55',
   }
 };
-
-export const DEFAULT_FONTS = { body: 'Inter', heading: 'Inter', baseSize: 16, headingWeight: '700' };
 
 // Color for a card by its id or label: gold, blue, pink, then a fallback.
 export function cardColor(theme, card) {

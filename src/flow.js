@@ -4,6 +4,9 @@
 export const CADENCES = [['biweekly', 'Every 2 weeks'], ['monthly', 'Monthly'], ['six_months', 'Every 6 months'], ['annual', 'Yearly'], ['once', 'One time']];
 export const BUCKETS = ['income_person1', 'income_person2', 'give', 'save', 'live', 'person1', 'person2'];
 
+// What each bucket is called on screen.
+export const bucketName = (b, names) => ({ income_person1: `${names.person1}'s paycheck`, income_person2: `${names.person2}'s paycheck`, person1: names.person1, person2: names.person2 })[b] || b[0].toUpperCase() + b.slice(1);
+
 export const monthly = (amount, cadence) => {
   const a = Number(amount) || 0;
   return cadence === 'biweekly' ? a * 26 / 12 : cadence === 'six_months' ? a / 6 : cadence === 'annual' ? a / 12 : cadence === 'once' ? 0 : a;
@@ -69,10 +72,10 @@ export function buildFlow(lines, config, names, today = todayNY()) {
   };
   const giveIn = totalInc * giveP, saveIn = totalInc * saveP;
   let { used: giveOut, o } = outflows('give', 'give', 0);
-  if (giveIn - giveOut > 0.5) link('give', node('give:residual', 'give', o, 'Accrues in Give'), giveIn - giveOut);
+  if (giveIn - giveOut > 0.5) link('give', node('give:residual', 'give', o, 'Stays in Give'), giveIn - giveOut);
   const sv = outflows('save', 'save', 20);
   const saveGap = sv.used - saveIn;
-  if (saveGap > 0.5) { node('drawdown', 'danger', 9, 'Save balance drawdown'); links.push({ source: 'drawdown', target: 'save', value: saveGap }); }
+  if (saveGap > 0.5) { node('drawdown', 'danger', 9, 'From Save balance'); links.push({ source: 'drawdown', target: 'save', value: saveGap }); }
   else if (-saveGap > 0.5) link('save', node('save:residual', 'save', sv.o, 'Stays in Save'), -saveGap);
   outflows('live', 'live', 40);
   ['person1', 'person2'].forEach((p, i) => {
