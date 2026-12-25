@@ -46,17 +46,17 @@ This is Mat's personal project. He is learning web development — **always expl
 ├── server/
 │   └── index.js           ← Express backend (Plaid API, auth, consent, transactions)
 ├── src/
-│   ├── App.jsx            ← Main app (~5800 lines): all views, state, calculations
-│   ├── main.jsx           ← React entry point
+│   ├── App.jsx            ← Data loading, navigation, lock screen, Home, Activity, Settings
+│   ├── ui.jsx             ← Shared formatting, type scale, styles and components (use these first)
+│   ├── route.js           ← The URL decides which screen is open (tabs, filters, month, card)
+│   ├── theme.js           ← Color tokens, light and dark
+│   ├── flow.js            ← Give/Save/Live math (pure functions)
 │   └── components/
-│       ├── Onboarding.jsx       ← First-time user onboarding wizard (10 steps)
-│       ├── PlaidLink.jsx        ← Bank connection flow via Plaid Link
-│       ├── AccountMappingUI.jsx ← Maps Plaid accounts → app buckets
-│       ├── BalanceChart.jsx     ← Single-account balance history (Area chart)
-│       ├── CreditCardChart.jsx  ← CC total/statement vs account balance (Area + Lines + overage shading)
-│       ├── NetPositionChart.jsx ← Net worth over time (checking minus CC balances)
-│       ├── SafeToSpendChart.jsx ← Personal account projection to next due date (monotone + daily interpolation)
-│       └── BudgetHealthChart.jsx← LIVE account projection to end of month (daily burn rate)
+│       ├── SimpleView.jsx       ← The card list Flip opens to, and paying one card step by step
+│       ├── CloseView.jsx        ← Payoff (per card statement) and P&L (per month)
+│       ├── FlowView.jsx         ← Give/Save/Live diagram and its editable lines
+│       ├── PlaidLink.jsx        ← Connect a bank
+│       └── AccountMappingUI.jsx ← Assign bank accounts to buckets (each open is a paid Plaid Balance call)
 ├── shared/                ← (Phase 3) Shared financial logic — imported by both web and mobile
 │   ├── financial.js       ← Pure calculation functions (splits, paydays, bills, projections)
 │   ├── health.js          ← Health score engine
@@ -91,6 +91,8 @@ PLAID_SECRET=<plaid-secret>
 PLAID_ENV=production
 PLAID_SANDBOX_SECRET=<plaid-sandbox-secret>  # enables test mode (sandbox Plaid client)
 PORT=3001
+FLIP_PASSWORD=<household-password>  # the one password on the lock screen; change it here (or in Vercel) and redeploy
+SUPABASE_SERVICE_ROLE_KEY=<service-role-key>
 ALLOWED_ORIGINS=<extra-cors-origins>  # optional, comma-separated URLs
 ```
 - The server uses explicit path resolution to load .env: `dotenv.config({ path: path.resolve(__dirname, '../.env') })`
@@ -111,66 +113,13 @@ ALLOWED_ORIGINS=<extra-cors-origins>  # optional, comma-separated URLs
 
 ---
 
-## THEME SYSTEM (Ink Wash)
-
-All UI colors use semantic theme tokens — never hardcode hex values.
-
-```js
-const theme = themes[themeMode]; // 'dark' or 'light'
-// Use: theme.bg, theme.cardBg, theme.text, theme.textMuted, theme.textDimmed
-// Status: theme.success, theme.danger, theme.warning
-// Accounts: theme.give, theme.save, theme.live, theme.mat, theme.mara
-// Derived: theme.dangerBg, theme.successBg, theme.dangerLight, theme.successLight
-```
-
-The `createStyles(theme, fonts)` function generates all shared style objects from theme tokens.
-
----
-
-## APP.JSX ARCHITECTURE (~5300 lines)
-
-### Key Sections (approximate line ranges — use Grep to find exact positions)
-| Section | ~Lines | Purpose |
-|---------|--------|---------|
-| Theme system + styles | 1–1100 | Theme tokens, `createStyles()`, all shared style objects |
-| State declarations | 1600–1670 | `useState` hooks for all app state |
-| Auth functions (OTP) | 1670–1810 | signup, login, logout, sendEmailOtp, verifyEmailOtp |
-| Financial functions | 1810–2900 | getPersonalSplits, calculateDisposableIncome, calculateHealth, etc. |
-| Consent functions | 2040–2095 | grantPlaidConsent, recordSignupConsent |
-| Sync & Plaid | 2097–2200 | syncBalances, syncTransactions, handleMappingSaved, handlePlaidSuccess |
-| Data fetching | 2200–3060 | fetchConfig, fetchSnapshots, fetchConnectedAccounts, fetchPlaidMappings |
-| Chart data (useMemo) | 3060–3150 | transforms snapshots into chart-ready arrays |
-| Public routes | 3482–3590 | `/privacy` page (renders before auth gate, no login required) |
-| Auth gate + login UI | 3590–3800 | Login/signup form, OTP verification screen |
-| Onboarding gate | ~4098 | Shows `<Onboarding>` when `onboardingComplete === false && connectedAccounts.length === 0` |
-| Dashboard view | 3800–4400 | Health score carousel, donut, suggestions, alerts, budget health |
-| Accounts view | 4400–4500 | Account list + chart drill-down |
-| Calendar view | 4500–4700 | Monthly calendar with bill markers |
-| Popup system | 4700–5100 | Slide-in panels for safeToSpend, positiveDetail, budgetHealth, etc. |
-| Bottom nav | end of JSX | Home → Accounts → Close → Activity → Calendar |
-| Close view | `components/CloseView.jsx` | Payoff (per card statement) + P&L (per month) tabs |
-
-### Key Patterns
-
-**Popup system:** `setActivePopup({ type: 'safeToSpend', person, data, calculation })` → renders in the popup section at bottom of JSX. Each type has its own render block.
-
-**disposableData pattern:** Objects passed to `SafeToSpendChart` with shape:
-```js
-{ accountBalance, nextPaymentAmount, nextDueDate, cushion, paydaysBeforeDue, depositAmounts }
-```
-`depositAmounts` is an array of `{ date, type, amount }` with exact per-payday splits.
-
-**Carousel pattern:** Horizontal swipe containers using `transform: translateX(-${slide * 100}%)` with touch handlers and dot indicators.
-
-**Name parameterization:** Person names are stored in `config.person1Name` / `config.person2Name` (from `app_config.person_1_name` / `person_2_name`). All UI strings use these instead of hardcoded "Mat"/"Mara". Chart components receive `person1Name`/`person2Name` as props. DEFAULT_CONFIG defaults to 'Mat'/'Mara' for backwards compatibility.
-
-### Key Financial Functions
-- `getPersonalSplits()` — Computes exact per-paycheck splits for Mat/Mara personal accounts
-- `calculateDisposableIncome(person)` — Returns disposableData object for mat/mara
-- `calculateBudgetHealth()` — Returns projected EOM LIVE balance, surplus/deficit, health score
-- `calculateHealth()` — Master function: computes score (0-100), alerts[], positives[], scoreBreakdown
-- `generateBillPaymentCalculation()` — Formatted calc string: Balance → Deposits → Projected → Payment → Remaining → Funds
-- `generateDisposableCalculation()` — Same order for safe-to-spend calculations
+## UI RULES
+- Colors come from theme tokens in `src/theme.js`. Never hardcode hex values.
+- Styles, font sizes and shared components come from `src/ui.jsx`. Do not add per-screen copies.
+- One word per idea: "sort" a charge, "bucket", "statement", "mark paid". No Plaid, Supabase or env var names on screen.
+- One filled button per screen. Color marks a state (short, late, paid) or a bucket, never decoration.
+- Every save checks the response and says so when it fails. Never show an empty state while loading or after an error.
+- Anything you would want back after a refresh (tab, filter, month, card) goes in the URL through `route.js`.
 
 ---
 
