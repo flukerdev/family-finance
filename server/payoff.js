@@ -5,7 +5,9 @@
 //   GET  /api/payoff/rules                       list allocation rules
 //   POST /api/payoff/rules                       { pattern, bucket, card_id? } upsert
 //   DELETE /api/payoff/rules/:id
-//   GET  /api/payoff/:card_id?start=&end=        statement window, transactions w/ allocations, transfers
+//   GET  /api/payoff/:card_id?start=&end=        statement window, transactions w/ allocations, transfers and what the bank already shows
+//   GET  /api/payoff/:card_id/statements         the last six statements, for the history bars
+//   POST /api/reconcile                          tick off bills and repayments the bank already shows
 //   POST /api/payoff/allocate                    { plaid_transaction_id, bucket, save_rule?, card_id? }
 //   POST /api/payoff/complete                    { card_id, period_start, period_end, due_date, statement_amount, allocations, transfers }
 //   GET  /api/pnl?month=YYYY-MM                  household income statement for a calendar month
@@ -13,6 +15,8 @@
 // Money never moves. These endpoints only compute what to move and record what you did.
 
 import { Router } from 'express';
+import { monthly } from '../src/flow.js';
+import { spotMoves, spotPayment, reconcile } from './reconcile.js';
 
 const router = Router();
 
@@ -97,44 +101,54 @@ function matchRule(txn, rules, cardId) {
   // Card-specific rules win over global ones; longer patterns win over shorter.
   const sorted = [...rules]
     .filter(r => !r.card_id || r.card_id === cardId)
-    .sort((a, b) => (b.card_id ? 1 : 0) - (a.card_id ? 1 : 0) || b.pattern.length - a.pattern.length);
+    .sort((a, b) => (b.card_id ? 1 : 0) - (a.card_id ? 1 : 0) || b.pattern.length - a.pattern.length || (b.confidence || 0) - (a.confidence || 0));
   return sorted.find(r => hay.includes(r.pattern.toLowerCase())) || null;
 }
 
-// A rule becomes trusted after this many consistent confirmations; below that the
-// charge still gets the rule's bucket but shows up in the review queue.
-export const TRUSTED_CONFIDENCE = 2;
+// How a charge gets its bucket, most certain first:
+//   1. you picked it                          (manual)
+//   2. you answered for this merchant before  (rule), unless your answers disagree with each other
+//   3. your past picks for this kind of charge on this card nearly all agree (guess), small amounts only
+//   4. otherwise it goes to the card's own payer and Flip asks you
+const GUESS_MIN_VOTES = 3, GUESS_AGREEMENT = 0.8, GUESS_MAX_AMOUNT = 150;
 
-export function allocateTransactions(txns, { rules, overrides, defaultBucket, cardId }) {
+export function allocateTransactions(txns, { rules, overrides, defaultBucket, cardId, votes = {} }) {
   return txns.map(t => {
     const override = overrides[t.plaid_transaction_id];
-    if (override) return { ...t, bucket: override.bucket, source: 'manual', confidence: 99, needs_review: false, note: override.note || null };
+    if (override) return { ...t, bucket: override.bucket, source: 'manual', needs_review: false, note: override.note || null };
     const rule = matchRule(t, rules, cardId);
-    if (rule) {
-      const c = rule.confidence ?? 1;
-      return { ...t, bucket: rule.bucket, source: 'rule', rule_id: rule.id, rule_pattern: rule.pattern, confidence: c, needs_review: c < TRUSTED_CONFIDENCE };
-    }
-    return { ...t, bucket: defaultBucket, source: 'default', confidence: 0, needs_review: true };
+    if (rule) return { ...t, bucket: rule.bucket, source: 'rule', rule_id: rule.id, rule_pattern: rule.pattern, needs_review: !rule.trusted };
+    const tally = Object.entries(votes[`${cardId}|${pfc(t)?.detailed}`] || {}).sort((x, y) => y[1] - x[1]);
+    const total = tally.reduce((s, [, n]) => s + n, 0);
+    if (total >= GUESS_MIN_VOTES && tally[0][1] / total >= GUESS_AGREEMENT && Math.abs(Number(t.amount)) <= GUESS_MAX_AMOUNT)
+      return { ...t, bucket: tally[0][0], source: 'guess', needs_review: false };
+    return { ...t, bucket: defaultBucket, source: 'default', needs_review: true };
   });
 }
 
-// Confidence = how many of the user's own decisions agree with the rule. Derived from
-// transaction_allocations joined to transactions by merchant, so no extra schema is needed.
-async function attachConfidence(supabase, rules) {
-  if (!rules.length) return rules;
+// Reads every pick you have made and works out (a) how far each merchant rule agrees with
+// them and (b) which bucket each kind of charge usually lands in, per card.
+async function learn(supabase, rules) {
   const { data: allocs } = await supabase.from('transaction_allocations').select('plaid_transaction_id, bucket');
-  if (!allocs?.length) return rules.map(r => ({ ...r, confidence: 1 }));
-  const ids = allocs.map(a => a.plaid_transaction_id);
-  const names = {};
+  const picks = (allocs || []).filter(x => !NO_RULE_BUCKETS.includes(x.bucket));
+  const ids = picks.map(x => x.plaid_transaction_id), txn = {};
   for (let i = 0; i < ids.length; i += 200) {
-    const { data } = await supabase.from('transactions').select('plaid_transaction_id, merchant_name, name').in('plaid_transaction_id', ids.slice(i, i + 200));
-    (data || []).forEach(t => { names[t.plaid_transaction_id] = `${t.merchant_name || ''} ${t.name || ''}`.toLowerCase(); });
+    const { data } = await supabase.from('transactions').select('plaid_transaction_id, merchant_name, name, app_account_type, personal_finance_category').in('plaid_transaction_id', ids.slice(i, i + 200));
+    (data || []).forEach(t => { txn[t.plaid_transaction_id] = { ...t, hay: `${t.merchant_name || ''} ${t.name || ''}`.toLowerCase() }; });
   }
-  return rules.map(r => {
-    const pat = r.pattern.toLowerCase();
-    const agree = allocs.filter(a => a.bucket === r.bucket && (names[a.plaid_transaction_id] || '').includes(pat)).length;
-    return { ...r, confidence: Math.max(1, agree) };
+  const votes = {};
+  for (const x of picks) {
+    const t = txn[x.plaid_transaction_id], detailed = t && pfc(t)?.detailed;
+    if (!detailed) continue;
+    const key = `${String(t.app_account_type).replace(/_total$/, '')}|${detailed}`;
+    votes[key] = votes[key] || {}; votes[key][x.bucket] = (votes[key][x.bucket] || 0) + 1;
+  }
+  const judged = rules.map(r => {
+    const same = picks.filter(x => (txn[x.plaid_transaction_id]?.hay || '').includes(r.pattern.toLowerCase()));
+    const agree = same.filter(x => x.bucket === r.bucket).length;
+    return { ...r, confidence: Math.max(1, agree), trusted: Math.max(1, agree) > same.length - agree };
   });
+  return { rules: judged, votes };
 }
 
 // Sum by bucket, then turn that into the transfers needed into the paying account.
@@ -168,7 +182,7 @@ async function loadRulesAndOverrides(supabase, txnIds) {
   ]);
   const overrideMap = {};
   (overrides || []).forEach(o => { overrideMap[o.plaid_transaction_id] = o; });
-  return { rules: await attachConfidence(supabase, rules || []), overrides: overrideMap };
+  return { ...(await learn(supabase, rules || [])), overrides: overrideMap };
 }
 
 async function loadCard(supabase, cardId) {
@@ -189,7 +203,7 @@ function cardTxnQuery(supabase, cardId, start, end) {
 router.get('/payoff/rules', async (req, res) => {
   const { data, error } = await req.supabase.from('allocation_rules').select('*').order('pattern');
   if (error) return res.status(500).json({ error: error.message });
-  res.json({ rules: await attachConfidence(req.supabase, data || []), trusted_at: TRUSTED_CONFIDENCE });
+  res.json({ rules: (await learn(req.supabase, data || [])).rules });
 });
 
 router.post('/payoff/rules', async (req, res) => {
@@ -318,40 +332,40 @@ router.get('/payoff/history', async (req, res) => {
 });
 
 // ─── The payoff view for one card ────────────────────────────────────────────
-router.get('/payoff/:card_id', async (req, res) => {
-  try {
-    const cardId = req.params.card_id;
-    const card = await loadCard(req.supabase, cardId);
-    if (!card) return res.status(404).json({ error: `No credit card configured with card_id '${cardId}'. Set it up under Accounts.` });
+const isPayment = t => Number(t.amount) < 0 && /CREDIT_CARD_PAYMENT|^TRANSFER_IN/.test(pfc(t)?.detailed || '');
+
+// Returns null when the card does not exist.
+async function buildPayoff(supabase, cardId, query = {}) {
+    const card = await loadCard(supabase, cardId);
+    if (!card) return null;
 
     const computed = statementWindow(card);
     const dateRe = /^\d{4}-\d{2}-\d{2}$/;
-    let start = dateRe.test(req.query.start || '') ? req.query.start : computed.start;
-    let end = dateRe.test(req.query.end || '') ? req.query.end : computed.end;
+    let start = dateRe.test(query.start || '') ? query.start : computed.start;
+    let end = dateRe.test(query.end || '') ? query.end : computed.end;
     const payingBucket = card.paid_from_bucket || 'live';
 
     // A saved statement for this cycle (matched by close date, +/- 3 days) pins the exact window,
     // because real statement periods drift a day or two around the nominal close day.
-    const { data: priorRows } = await req.supabase.from('payoffs').select('*').eq('card_id', cardId)
+    const { data: priorRows } = await supabase.from('payoffs').select('*').eq('card_id', cardId)
       .gte('period_end', addDays(end, -3)).lte('period_end', addDays(end, 3)).order('period_end', { ascending: false }).limit(1);
     const prior = priorRows?.[0] || null;
-    if (prior && !req.query.start && !req.query.end) { start = prior.period_start; end = prior.period_end; }
+    if (prior && !query.start && !query.end) { start = prior.period_start; end = prior.period_end; }
 
     const [{ data: txns, error: txnErr }, { data: snap }, { data: cfg }] = await Promise.all([
-      cardTxnQuery(req.supabase, cardId, start, end),
-      req.supabase.from('balance_snapshots').select('buckets, cards, created_at').order('created_at', { ascending: false }).limit(1).maybeSingle(),
-      req.supabase.from('app_config').select('cushion, split_give, split_save').order('created_at', { ascending: false }).limit(1).maybeSingle(),
+      cardTxnQuery(supabase, cardId, start, end),
+      supabase.from('balance_snapshots').select('buckets, cards, created_at').order('created_at', { ascending: false }).limit(1).maybeSingle(),
+      supabase.from('app_config').select('cushion, split_give, split_save').order('created_at', { ascending: false }).limit(1).maybeSingle(),
     ]);
-    if (txnErr) return res.status(500).json({ error: txnErr.message });
+    if (txnErr) throw new Error(txnErr.message);
 
     // Card payments and other credits coming INTO the card are not spending: keep them out of the
     // allocation and report them separately.
-    const isPayment = t => Number(t.amount) < 0 && /CREDIT_CARD_PAYMENT|^TRANSFER_IN/.test(pfc(t)?.detailed || '');
     const posted = (txns || []).filter(t => !t.pending);
     const payments = posted.filter(isPayment);
     const list = posted.filter(t => !isPayment(t));
-    const { rules, overrides } = await loadRulesAndOverrides(req.supabase, list.map(t => t.plaid_transaction_id));
-    const allocated = allocateTransactions(list, { rules, overrides, defaultBucket: payingBucket, cardId });
+    const { rules, overrides, votes } = await loadRulesAndOverrides(supabase, list.map(t => t.plaid_transaction_id));
+    const allocated = allocateTransactions(list, { rules, overrides, votes, defaultBucket: payingBucket, cardId });
     const { totals, transfers: rawTransfers, total, reimbursedSplit } = buildTransfers(allocated, payingBucket,
       { give: cfg?.split_give != null ? Number(cfg.split_give) : undefined, save: cfg?.split_save != null ? Number(cfg.split_save) : undefined });
     const frontFrom = prior && prior.transfers && !Array.isArray(prior.transfers) ? prior.transfers.front_from || null : null;
@@ -363,35 +377,29 @@ router.get('/payoff/:card_id', async (req, res) => {
     // Window totals go by transaction date and can miss credits that Amex posted to a different
     // statement, so the difference is attributed to the paying bucket rather than hidden.
     const snapCard = snap?.cards?.[cardId] || null;
-    const plaidStatement = snapCard && snapCard.statement != null && snapCard.statement !== snapCard.total ? snapCard.statement : null;
+    // The bank only reports the latest statement, so never use it for an older one.
+    const plaidStatement = start >= computed.start && snapCard && snapCard.statement != null && snapCard.statement !== snapCard.total ? snapCard.statement : null;
     const enteredStatement = prior?.statement_amount != null ? Number(prior.statement_amount) : null;
     const statementAmount = enteredStatement ?? plaidStatement ?? total;
     const statementSource = enteredStatement != null ? 'entered' : plaidStatement != null ? 'plaid' : 'window';
     const difference = num(statementAmount - total);
     const payingBalance = snap?.buckets?.[payingBucket] ?? null;
-    const transfersIn = num(transfers.reduce((s, t) => s + t.amount, 0));
+    // What has already happened at the bank since this statement closed.
+    const { data: since } = await supabase.from('transactions').select('plaid_transaction_id, date, amount, name, merchant_name, app_account_type, personal_finance_category, pending')
+      .gte('date', end).lte('date', addDays(end, 60)).order('date', { ascending: true });
+    const tracked = spotMoves(transfers, since || []);
+    const payment = spotPayment({ cardId, payingBucket, amount: statementAmount, charges: total, after: end, txns: since || [] });
+    // Money that already arrived is in the balance, so only count what is still to come.
+    const transfersIn = num(tracked.filter(t => t.status !== 'done').reduce((s, t) => s + t.amount, 0));
     const cushion = Number(cfg?.cushion ?? 0);
     const afterPayment = payingBalance != null ? num(payingBalance + transfersIn - statementAmount) : null;
     const daysUntilDue = computed.due ? Math.round((parse(computed.due) - parse(todayLocal())) / 86400000) : null;
     const needsReview = allocated.filter(t => t.needs_review);
 
-    // Did a payment for this statement already hit the card? Look for a card payment posted after the
-    // close date that matches the statement amount (or at least covers the window). That makes a card
-    // you paid outside the app show as Paid instead of overdue.
-    let autoPaid = null;
-    if (!prior?.paid_at) {
-      const { data: laterPays } = await req.supabase.from('transactions').select('date, amount, name, personal_finance_category')
-        .in('app_account_type', [cardId, `${cardId}_total`]).gt('date', end).lte('date', addDays(end, 60)).lt('amount', 0).eq('pending', false);
-      const pays = (laterPays || []).filter(t => /CREDIT_CARD_PAYMENT/.test(pfc(t)?.detailed || ''));
-      const target = statementAmount;
-      const hit = pays.find(t => Math.abs(Math.abs(Number(t.amount)) - target) <= Math.max(1, target * 0.01))
-        || pays.find(t => Math.abs(Number(t.amount)) >= Math.max(1, total * 0.9));
-      if (hit) autoPaid = { date: hit.date, amount: Math.abs(Number(hit.amount)) };
-    }
     const linked = !!(card.plaid_account_id) || list.length > 0;
     // The balance sync falls back to the current balance when Plaid has no last_statement_balance,
     // so statement === total means "unknown", not "statement equals current".
-    res.json({
+    return {
       statement: { amount: statementAmount, source: statementSource, difference, entered: enteredStatement, plaid: plaidStatement },
       readiness: {
         paying_balance: payingBalance, transfers_in: transfersIn, after_payment: afterPayment, cushion,
@@ -412,16 +420,59 @@ router.get('/payoff/:card_id', async (req, res) => {
       transactions: allocated,
       pending_count: (txns || []).length - list.length,
       totals,
-      transfers,
+      transfers: tracked,
+      payment,
       transactions_total: total,
       statement_balance: plaidStatement,
       current_balance: snapCard?.total ?? null,
       balance_as_of: snap?.created_at || null,
-      completed: prior?.paid_at ? prior : autoPaid ? { auto: true, paid_at: `${autoPaid.date}T12:00:00Z`, statement_amount: autoPaid.amount } : null,
+      // Paid means the bank shows it, or you said so by hand.
+      completed: payment?.status === 'done' ? { ...(prior?.paid_at ? prior : {}), seen_on: payment.seen_on, paid_at: `${payment.date}T12:00:00Z`, statement_amount: payment.amount } : prior?.paid_at ? prior : null,
       linked,
-    });
+    };
+}
+
+router.get('/payoff/:card_id', async (req, res) => {
+  try {
+    const view = await buildPayoff(req.supabase, req.params.card_id, req.query);
+    if (!view) return res.status(404).json({ error: 'No such card' });
+    res.json(view);
   } catch (err) {
     console.error('GET /api/payoff/:card_id', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// The last few statements for one card, oldest first, for the history bars.
+router.get('/payoff/:card_id/statements', async (req, res) => {
+  try {
+    const cardId = req.params.card_id, card = await loadCard(req.supabase, cardId);
+    if (!card) return res.status(404).json({ error: 'No such card' });
+    const windows = []; let w = statementWindow(card);
+    for (let i = 0; i < 6; i++) { windows.unshift({ start: w.start, end: w.end }); w = statementWindow(card, addDays(w.start, -1)); }
+    const [{ data: txns, error }, { data: saved }] = await Promise.all([
+      cardTxnQuery(req.supabase, cardId, windows[0].start, windows[5].end),
+      req.supabase.from('payoffs').select('period_start, period_end, statement_amount').eq('card_id', cardId),
+    ]);
+    if (error) throw new Error(error.message);
+    const charges = (txns || []).filter(t => !t.pending && !isPayment(t));
+    res.json({ statements: windows.map(({ start, end }) => {
+      const s = (saved || []).find(p => p.period_end >= addDays(end, -3) && p.period_end <= addDays(end, 3));
+      const from = s?.period_start || start, to = s?.period_end || end;
+      return { start: from, end: to, amount: s?.statement_amount != null ? num(s.statement_amount) : num(charges.filter(t => t.date >= from && t.date <= to).reduce((sum, t) => sum + Number(t.amount), 0)) };
+    }) });
+  } catch (err) {
+    console.error('GET /api/payoff/:card_id/statements', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Runs after each bank update: spots bills and repayments that went through and updates them.
+router.post('/reconcile', async (req, res) => {
+  try {
+    res.json(await reconcile(req.supabase, req.userId, { buildPayoff, today: todayLocal() }));
+  } catch (err) {
+    console.error('POST /api/reconcile', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -439,11 +490,12 @@ router.get('/pnl', async (req, res) => {
     const start = `${month}-01`;
     const end = `${month}-${pad(daysInMonth(y, m - 1))}`;
 
-    const [{ data: txns, error }, { data: cards }, { data: cfg }] = await Promise.all([
+    const [{ data: txns, error }, { data: cards }, { data: liveLines, error: planErr }] = await Promise.all([
       req.supabase.from('transactions').select('*').gte('date', start).lte('date', end).eq('pending', false),
       req.supabase.from('credit_cards').select('*'),
-      req.supabase.from('app_config').select('*').order('created_at', { ascending: false }).limit(1).maybeSingle(),
+      req.supabase.from('flow_lines').select('name, amount, cadence, start_date, end_date, active').eq('bucket', 'live'),
     ]);
+    if (planErr) return res.status(500).json({ error: planErr.message });
     if (error) return res.status(500).json({ error: error.message });
 
     const cardIds = new Set((cards || []).map(c => c.card_id).concat(['blue', 'gold', 'discover']));
@@ -451,7 +503,7 @@ router.get('/pnl', async (req, res) => {
     (cards || []).forEach(c => { payingBucketByCard[c.card_id] = c.paid_from_bucket || 'live'; });
 
     const all = txns || [];
-    const { rules, overrides } = await loadRulesAndOverrides(req.supabase, all.map(t => t.plaid_transaction_id));
+    const { rules, overrides, votes } = await loadRulesAndOverrides(req.supabase, all.map(t => t.plaid_transaction_id));
 
     const income = [];        // negative amounts on checking accounts (Plaid: negative = money in)
     const spending = [];      // positive amounts anywhere (cards + checking), refunds net against them
@@ -476,7 +528,7 @@ router.get('/pnl', async (req, res) => {
       let bucket = type;
       if (onCard) {
         const cardId = type.replace(/_total$/, '');
-        const [a] = allocateTransactions([t], { rules, overrides, defaultBucket: payingBucketByCard[cardId] || 'live', cardId });
+        const [a] = allocateTransactions([t], { rules, overrides, votes, defaultBucket: payingBucketByCard[cardId] || 'live', cardId });
         bucket = a.bucket;
       }
       spending.push({ ...t, primary, detailed, bucket });
@@ -492,11 +544,13 @@ router.get('/pnl', async (req, res) => {
     const incomeTotal = num(income.reduce((s, t) => s + Math.abs(Number(t.amount)), 0));
     const spendTotal = num(spending.reduce((s, t) => s + Number(t.amount), 0));
 
-    // Live plan: the fixed monthly lines in app_config. Column names per CLAUDE.md.
-    const liveKeys = ['monthly_rent', 'monthly_groceries', 'monthly_gas', 'monthly_date_nights', 'monthly_power', 'monthly_gym', 'monthly_insurance', 'monthly_subscriptions'];
+    // Live plan: the Live lines on the Plan screen that were running during this month.
     const livePlan = {};
-    let livePlanTotal = 0;
-    if (cfg) for (const k of liveKeys) if (cfg[k] != null) { livePlan[k.replace(/^monthly_/, '')] = num(cfg[k]); livePlanTotal = num(livePlanTotal + Number(cfg[k])); }
+    for (const l of liveLines || []) {
+      if (l.active === false || (l.start_date && l.start_date > end) || (l.end_date && l.end_date < start)) continue;
+      livePlan[l.name] = num((livePlan[l.name] || 0) + monthly(l.amount, l.cadence));
+    }
+    const livePlanTotal = num(Object.values(livePlan).reduce((s, v) => s + v, 0));
     const liveActual = num(spending.filter(t => t.bucket === 'live').reduce((s, t) => s + Number(t.amount), 0));
 
     res.json({

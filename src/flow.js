@@ -85,13 +85,25 @@ export function buildFlow(lines, config, names, today = todayNY()) {
   });
 
   const totals = { income: totalInc, give: giveIn, save: saveIn, live, saveOut: sv.used, saveGap, personal: totalInc - giveIn - saveIn - live };
-  return { nodes, links, totals };
+  return { nodes, links, totals, active: l => isActive(l, today) };
 }
 
-// Lines with a date coming up (for the Home "coming up" card)
+// Lines with a date coming up
 export function upcoming(lines, today = todayNY(), days = 45) {
   const lim = new Date(`${today}T00:00:00`); lim.setDate(lim.getDate() + days);
   const limIso = lim.toISOString().slice(0, 10);
   return lines.filter(l => l.active !== false && !l.bucket.startsWith('income_') && l.next_due && l.next_due <= limIso && (!l.end_date || l.end_date >= l.next_due))
     .sort((a, b) => a.next_due.localeCompare(b.next_due));
+}
+
+// The only bills worth interrupting you for. Autopay stays quiet unless the account can't cover it
+// or the payment never showed up; anything you send yourself appears ten days ahead.
+export function billsNeedingYou(lines, balances = {}, today = todayNY()) {
+  const days = iso => Math.round((new Date(`${iso}T00:00:00`) - new Date(`${today}T00:00:00`)) / 86400000);
+  return upcoming(lines, today, 10).map(l => {
+    const d = days(l.next_due), auto = /auto/i.test(l.paid_how || ''), has = balances?.[l.bucket];
+    if (auto && d < -5) return { ...l, why: 'missing', days: d };
+    if (auto && d >= 0 && has != null && Number(has) < Number(l.amount)) return { ...l, why: 'short', short: Number(l.amount) - Number(has), days: d };
+    return auto ? null : { ...l, why: 'send', days: d };
+  }).filter(Boolean);
 }

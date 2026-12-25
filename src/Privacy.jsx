@@ -1,6 +1,6 @@
 // Public privacy policy page (Plaid compliance). Rendered at /privacy without login.
 export default function Privacy({ theme }) {
-  const styles = { container: { backgroundColor: theme.bg, color: theme.text, fontFamily: 'Inter, system-ui, sans-serif' } };
+  const styles = { container: { backgroundColor: theme.bg, color: theme.text, fontFamily: 'Figtree, system-ui, sans-serif' } };
   return (
       <div style={{ ...styles.container, minHeight: '100vh', padding: '2rem 1rem' }}>
         <div style={{

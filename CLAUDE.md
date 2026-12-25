@@ -44,17 +44,21 @@ This is Mat's personal project. He is learning web development — **always expl
 │   ├── fix-rls-security.sql        ← RLS audit/fix script (balance_snapshots leak fix)
 │   └── flexible-accounts-migration.sql ← Flexible accounts: credit_cards table, JSONB columns, data migration
 ├── server/
-│   └── index.js           ← Express backend (Plaid API, auth, consent, transactions)
+│   ├── index.js           ← Express backend (Plaid API, auth, consent, transactions)
+│   ├── payoff.js          ← Card statements, sorting charges into buckets, monthly spending
+│   └── reconcile.js       ← Watches the bank: spots transfers, card payments, bills and repayments
+├── public/                ← App icon
 ├── src/
-│   ├── App.jsx            ← Data loading, navigation, lock screen, Home, Activity, Settings
+│   ├── App.jsx            ← Loads data, lock screen, navigation (Cards, Spending, Plan, Settings)
 │   ├── ui.jsx             ← Shared formatting, type scale, styles and components (use these first)
-│   ├── route.js           ← The URL decides which screen is open (tabs, filters, month, card)
+│   ├── route.js           ← The URL decides which screen is open
 │   ├── theme.js           ← Color tokens, light and dark
-│   ├── flow.js            ← Give/Save/Live math (pure functions)
+│   ├── flow.js            ← Plan math (pure functions, also used by the server)
 │   └── components/
-│       ├── SimpleView.jsx       ← The card list Flip opens to, and paying one card step by step
-│       ├── CloseView.jsx        ← Payoff (per card statement) and P&L (per month)
-│       ├── FlowView.jsx         ← Give/Save/Live diagram and its editable lines
+│       ├── CardsView.jsx        ← What each card needs: verdict, bars, moves, past statements, sorting
+│       ├── SpendingView.jsx     ← The month, and every transaction
+│       ├── PlanView.jsx         ← Where paychecks go. Its Live lines ARE the Live plan
+│       ├── SettingsView.jsx     ← Give/Save percentages, cards, banks, learned merchants
 │       ├── PlaidLink.jsx        ← Connect a bank
 │       └── AccountMappingUI.jsx ← Assign bank accounts to buckets (each open is a paid Plaid Balance call)
 ├── shared/                ← (Phase 3) Shared financial logic — imported by both web and mobile
@@ -114,9 +118,12 @@ ALLOWED_ORIGINS=<extra-cors-origins>  # optional, comma-separated URLs
 ---
 
 ## UI RULES
+- Flip never asks anyone to mark something as done. It watches the bank (`server/reconcile.js`) and updates itself. The only manual override sits under "Something look wrong?".
+- Ask only when unsure. Show a bill only when a person has to act on it.
+- Show it before you write it: a bar or a check beats a sentence.
 - Colors come from theme tokens in `src/theme.js`. Never hardcode hex values.
 - Styles, font sizes and shared components come from `src/ui.jsx`. Do not add per-screen copies.
-- One word per idea: "sort" a charge, "bucket", "statement", "mark paid". No Plaid, Supabase or env var names on screen.
+- One word per idea: "sort" a charge, "bucket", "statement", "move" money. No Plaid, Supabase or env var names on screen.
 - One filled button per screen. Color marks a state (short, late, paid) or a bucket, never decoration.
 - Every save checks the response and says so when it fails. Never show an empty state while loading or after an error.
 - Anything you would want back after a refresh (tab, filter, month, card) goes in the URL through `route.js`.
@@ -454,8 +461,10 @@ User-defined credit cards with due dates and which bucket pays them.
 - `POST /api/payoff/allocate` — `{ plaid_transaction_id, bucket, save_rule?, card_id? }` set a transaction's bucket; `save_rule` also creates an `allocation_rules` row from its merchant name
 - `GET/POST /api/payoff/rules`, `DELETE /api/payoff/rules/:id` — merchant-substring → bucket rules (card-specific rules beat global, longer patterns beat shorter)
 - `POST /api/payoff/complete` — record that the transfers were made and the card paid (`payoffs` table, upsert on card + period_end)
+- `GET /api/payoff/:card_id/statements` — the last six statements for the history bars
+- `POST /api/reconcile` — run after each sync: moves bill due dates on and settles repayments once the bank shows them. Transfers and card payments are detected live in `GET /api/payoff/:card_id` (`transfers[].status`, `payment`)
 - `GET /api/payoff/history`
-- `GET /api/pnl?month=YYYY-MM` — household income statement for a calendar month: income (negative amounts on checking), spending by bucket and by Plaid category (card charges allocated like payoff), net, Live planned (app_config bills) vs actual, and the excluded internal transfers / card payments
+- `GET /api/pnl?month=YYYY-MM` — household income statement for a calendar month: income (negative amounts on checking), spending by bucket and by Plaid category (card charges allocated like payoff), net, Live planned (the Live lines in flow_lines) vs actual, and the excluded internal transfers / card payments
 - Buckets: `give, save, live, person1, person2, marriage_starter`. Money never moves; the app only computes and records.
 
 ### Test Mode

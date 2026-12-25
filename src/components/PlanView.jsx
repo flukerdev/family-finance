@@ -1,23 +1,22 @@
 import { Fragment, useState, useEffect, useMemo, useRef } from 'react';
 import { sankey, sankeyLinkHorizontal, sankeyJustify } from 'd3-sankey';
 import { buildFlow, monthly, bucketName, CADENCES, BUCKETS, todayNY } from '../flow';
-import { fmt, fmtDateYear, type, Header, Field, Dot, Disclosure, Skeleton } from '../ui';
+import { fmt, fmtDateYear, type, Header, Field, Dot, Disclosure, Problem, Skeleton } from '../ui';
 
-// ─── Flow: the Give/Save/Live picture, drawn from flow_lines and editable in place.
+// ─── Plan: where each month's paychecks go, drawn from flow_lines ────────────
+// One bar, one row per bucket. Open a row to see and edit its lines.
+// The Live lines here are also the Live plan on the Spending screen.
 const whole = n => (Number(n) || 0).toLocaleString('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 0 });
 const ORDER = { income: 0, danger: 1, give: 2, save: 3, live: 4, person: 5 };
 const hue = n => n.id.split(':')[0] === 'person2' ? 'person2' : n.group;   // Mara's money keeps her color
 const cadenceName = c => CADENCES.find(([k]) => k === c)?.[1] || c;
 
-export default function FlowView({ theme, s, session, config, supabase, personNames: names, authFetch, apiUrl, showToast }) {
+export default function PlanView({ theme, s, api, session, config, supabase, personNames: names, showToast, go }) {
   const [lines, setLines] = useState(null);
   const [error, setError] = useState(false);
   const [edit, setEdit] = useState(null);
-  const [open, setOpen] = useState({});            // bucket -> expanded
+  const [open, setOpen] = useState('');            // the bucket (or extra) that is unfolded
   const [saving, setSaving] = useState(false);
-  const [ask, setAsk] = useState('');
-  const [asking, setAsking] = useState(false);
-  const [answer, setAnswer] = useState('');
 
   const load = async () => {
     setError(false);
@@ -28,8 +27,7 @@ export default function FlowView({ theme, s, session, config, supabase, personNa
   useEffect(() => { load(); }, []);
 
   const flow = useMemo(() => lines ? buildFlow(lines, config, names) : null, [lines, config, names.person1, names.person2]);
-  const colorOf = g => ({ income: theme.textMuted, danger: theme.danger, give: theme.give, save: theme.save, live: theme.live, person: theme.mat, person2: theme.mara, accent: theme.accent, success: theme.success })[g] || theme.accent;
-  const bucketDot = b => colorOf(b.startsWith('income') ? 'income' : b === 'person1' ? 'person' : b);
+  const colorOf = g => ({ income: theme.textMuted, danger: theme.danger, give: theme.give, save: theme.save, live: theme.live, person: theme.mat, person1: theme.mat, person2: theme.mara, accent: theme.accent, success: theme.success })[g] || theme.accent;
 
   const save = async (row) => {
     setSaving(true);
@@ -47,62 +45,91 @@ export default function FlowView({ theme, s, session, config, supabase, personNa
     if (e) return showToast(`Couldn't remove it. ${e.message}`);
     setEdit(null); await load(); showToast(`${row.name} removed`);
   };
-  const submitAsk = async (e) => {
-    e.preventDefault();
-    setAsking(true); setAnswer('');
-    try {
-      const r = await authFetch(`${apiUrl}/api/flow/prompt`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ instruction: ask }) });
-      const j = await r.json();
-      if (!r.ok) setAnswer(j.error || "Couldn't make that change."); else { setAnswer(j.summary || 'Changed.'); setAsk(''); await load(); }
-    } catch { setAnswer("Couldn't make that change. Try again."); } finally { setAsking(false); }
+  const toggle = k => { setEdit(null); setOpen(open === k ? '' : k); };
+  const newLine = (b, n) => ({ bucket: b, name: '', amount: '', cadence: b.startsWith('income') ? 'biweekly' : 'monthly', category: '', sort: n, active: true });
+  // The editable lines of one bucket.
+  const lineList = (b) => {
+    const rows = lines.filter(l => l.bucket === b);
+    const editor = (row, onDelete) => <Editor key={row.id || 'new'} row={edit} setRow={setEdit} saving={saving} onSave={() => save(edit)} onCancel={() => setEdit(null)} onDelete={onDelete} theme={theme} s={s} names={names} />;
+    return <>
+      {rows.map(l => edit?.id === l.id ? editor(l, () => remove(l)) : <LineRow key={l.id} l={l} theme={theme} s={s} onEdit={() => setEdit({ ...l })} />)}
+      {edit && !edit.id && edit.bucket === b ? editor(edit) : <div><button style={s.linkBtn} onClick={() => setEdit(newLine(b, rows.length))}>{b.startsWith('income') ? `Add to ${bucketName(b, names)}` : 'Add a line'}</button></div>}
+    </>;
   };
 
-  const bucketRows = (b) => {
-    const rows = lines.filter(l => l.bucket === b);
-    const total = rows.filter(l => l.active !== false).reduce((t, l) => t + monthly(l.amount, l.cadence), 0);
-    const editor = (row, onDelete) => <Editor key={row.id || 'new'} row={edit} setRow={setEdit} saving={saving} onSave={() => save(edit)} onCancel={() => setEdit(null)} onDelete={onDelete} theme={theme} s={s} names={names} />;
-    return (
-      <Fragment key={b}>
-        <Disclosure theme={theme} s={s} open={!!open[b]} onToggle={() => setOpen(o => ({ ...o, [b]: !o[b] }))}>
-          <Dot color={bucketDot(b)} /><span style={{ ...s.grow, fontWeight: 600 }}>{bucketName(b, names)}</span><span style={s.num}>{fmt(total)}/mo</span>
-        </Disclosure>
-        {open[b] && rows.map(l => edit?.id === l.id ? editor(l, () => remove(l)) : <LineRow key={l.id} l={l} theme={theme} s={s} onEdit={() => setEdit({ ...l })} />)}
-        {open[b] && (edit && !edit.id && edit.bucket === b ? editor(edit) : (
-          <div><button style={s.linkBtn} onClick={() => setEdit({ bucket: b, name: '', amount: '', cadence: b.startsWith('income') ? 'biweekly' : 'monthly', category: '', sort: rows.length, active: true })}>Add a line</button></div>
-        ))}
-      </Fragment>
-    );
-  };
+  const t = flow?.totals;
+  const pct = v => Math.round(Number(v) * 1000) / 10;
+  const each = t ? Math.max(0, t.personal / 2) : 0;
+  const parts = t ? [
+    ['give', 'Give', t.give, `${pct(config?.split_give ?? 0.2)}%`], ['save', 'Save', t.save, `${pct(config?.split_save ?? 0.15)}%`],
+    ['live', 'Live', t.live], ['person1', names.person1, each], ['person2', names.person2, each],
+  ] : [];
+  const planned = b => lines.filter(l => l.bucket === b && flow.active(l)).reduce((sum, l) => sum + monthly(l.amount, l.cadence), 0);
+  const left = b => b === 'live' ? 0 : parts.find(p => p[0] === b)[2] - planned(b);
 
   return (
     <>
-      <Header title="Flow" theme={theme} />
-      {error && <div role="alert" style={{ ...s.error, display: 'flex', alignItems: 'center' }}><span style={s.grow}>Couldn't load Flow.</span><button style={s.linkBtn} onClick={load}>Try again</button></div>}
-      {!lines && !error && <Skeleton theme={theme} heights={[540, 46, 46, 46]} />}
-      {flow?.totals.saveGap > 0.5 && (
-        <div style={{ ...s.card, borderColor: theme.danger }}>
-          <div style={{ fontWeight: 600, color: theme.danger }}>Save is short {fmt(flow.totals.saveGap)} a month</div>
-          <div style={s.hint}>{fmt(flow.totals.saveOut)} goes out and {fmt(flow.totals.save)} comes in.</div>
-        </div>
-      )}
-      {flow?.links.length > 0 && <div style={{ ...s.card, padding: '0.5rem 0.25rem' }}><Sankey flow={flow} theme={theme} colorOf={colorOf} /></div>}
-      {flow && flow.links.length === 0 && <p style={{ color: theme.textMuted }}>Add a paycheck to draw the flow.</p>}
-
-      {lines && <div className="cols">
-        <div className="divided" style={{ ...s.card, padding: '0 1rem' }}>{BUCKETS.slice(0, 4).map(bucketRows)}</div>
+      <Header title="Plan" theme={theme} s={s} go={go} />
+      {error && <Problem s={s} onRetry={load}>Couldn't load your plan.</Problem>}
+      {!lines && !error && <Skeleton theme={theme} heights={[110, 330]} />}
+      {t && <div className="cols">
         <div>
-          <div className="divided" style={{ ...s.card, padding: '0 1rem' }}>{BUCKETS.slice(4).map(bucketRows)}</div>
-          <form onSubmit={submitAsk} style={{ marginTop: '1.25rem' }}>
-            <Field label="Describe a change" theme={theme}>
-              <textarea style={{ ...s.input, minHeight: 72, resize: 'vertical' }} placeholder="Add a $150 monthly pledge to Give" value={ask} onChange={e => setAsk(e.target.value)} />
-            </Field>
-            <button type="submit" style={s.primaryBtn} disabled={asking || !ask.trim()}>{asking ? 'Changing…' : 'Make the change'}</button>
-            {answer && <p role="status" style={s.hint}>{answer}</p>}
-          </form>
+          <section style={{ marginBottom: '1.25rem' }}>
+            <div style={{ color: theme.textMuted }}>Coming in each month</div>
+            <div style={{ fontSize: type.hero, fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums' }}>{whole(t.income)}</div>
+            {t.income > 0 && <div role="img" aria-label={parts.map(p => `${p[1]} ${whole(p[2])}`).join(', ')} style={{ display: 'flex', gap: 3, height: 20, marginTop: '0.75rem' }}>
+              {parts.filter(p => p[2] > 0).map(([b, , v]) => <div key={b} style={{ flex: `${v} 1 0`, minWidth: 4, borderRadius: 5, background: colorOf(b) }} />)}
+            </div>}
+          </section>
+          {t.income > 0 && t.personal < -0.5 && <div role="alert" style={s.error}>This plan spends {fmt(-t.personal)} more than comes in each month.</div>}
+          {t.saveGap > 0.5 && <div role="alert" style={s.error}>Save is short {fmt(t.saveGap)} a month. {fmt(t.saveOut)} goes out and {fmt(t.save)} comes in.</div>}
+
+          <div className="divided" style={{ ...s.card, padding: '0 1rem' }}>
+            {parts.map(([b, label, amount, share]) => (
+              <Fragment key={b}>
+                <Disclosure theme={theme} s={s} open={open === b} onToggle={() => toggle(b)}>
+                  <Dot color={colorOf(b)} /><span style={{ ...s.grow, fontWeight: 600 }}>{label}{share && <span style={{ fontWeight: 400, color: theme.textMuted, marginLeft: 8 }}>{share}</span>}</span><span style={{ ...s.num, fontWeight: 600 }}>{fmt(amount)}</span>
+                </Disclosure>
+                {open === b && lineList(b)}
+                {open === b && left(b) > 0.5 && <div style={{ ...s.row, color: theme.textMuted }}><span style={s.grow}>{b.startsWith('person') ? 'Free to spend' : 'Not spoken for'}</span><span style={s.num}>{fmt(left(b))}</span></div>}
+              </Fragment>
+            ))}
+          </div>
+        </div>
+
+        <div>
+          <div className="divided" style={{ ...s.card, padding: '0 1rem' }}>
+            <Disclosure theme={theme} s={s} open={open === 'pay'} onToggle={() => toggle('pay')}><span style={s.grow}>Paychecks</span></Disclosure>
+            {open === 'pay' && <>{lineList('income_person1')}{lineList('income_person2')}</>}
+            <Disclosure theme={theme} s={s} open={open === 'ask'} onToggle={() => toggle('ask')}><span style={s.grow}>Describe a change</span></Disclosure>
+            {open === 'ask' && <Ask theme={theme} s={s} api={api} onChanged={load} />}
+            <Disclosure theme={theme} s={s} open={open === 'map'} onToggle={() => toggle('map')}><span style={s.grow}>Full flow diagram</span></Disclosure>
+            {open === 'map' && (flow.links.length ? <div style={{ margin: '0 -0.75rem', padding: '0.5rem 0' }}><Sankey flow={flow} theme={theme} colorOf={colorOf} /></div> : <p style={s.hint}>Add a paycheck to draw it.</p>)}
+          </div>
+          <button onClick={() => go('/settings')} style={s.linkBtn}>Change the Give and Save percentages</button>
         </div>
       </div>}
-      {lines && <p style={s.hint}>Give takes {Math.round((config?.split_give ?? 0.2) * 100)}% and Save {Math.round((config?.split_save ?? 0.15) * 100)}% of each paycheck. Live is shared by take-home pay, and what's left splits evenly.</p>}
     </>
+  );
+}
+
+// Plain-English edits, applied by the server.
+function Ask({ theme, s, api, onChanged }) {
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [answer, setAnswer] = useState('');
+  const submit = async (e) => {
+    e.preventDefault(); setBusy(true); setAnswer('');
+    try { const j = await api('flow/prompt', { instruction: text }); setAnswer(j.summary || 'Changed.'); setText(''); await onChanged(); }
+    catch (err) { console.error(err); setAnswer(/API_KEY/.test(err.message) ? "This isn't switched on yet. Edit the lines above instead." : "Couldn't make that change. Try again."); }
+    setBusy(false);
+  };
+  return (
+    <form onSubmit={submit} style={{ padding: '0.75rem 0' }}>
+      <textarea aria-label="Describe a change" style={{ ...s.input, minHeight: 72, resize: 'vertical', marginBottom: 8 }} placeholder="Add a $150 monthly pledge to Give" value={text} onChange={e => setText(e.target.value)} />
+      <button type="submit" style={s.primaryBtn} disabled={busy || !text.trim()}>{busy ? 'Changing…' : 'Make the change'}</button>
+      {answer && <p role="status" style={s.hint}>{answer}</p>}
+    </form>
   );
 }
 
