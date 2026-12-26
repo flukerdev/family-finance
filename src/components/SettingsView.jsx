@@ -1,21 +1,22 @@
 import { useState, useEffect } from 'react';
 import { cardColor } from '../theme';
-import { relTime, ordinal, type, Header, Field, Dot, Disclosure, Segmented } from '../ui';
+import { fmt, relTime, ordinal, type, Header, Field, Dot, Disclosure, Segmented } from '../ui';
 import PlaidLink from './PlaidLink';
 import AccountMappingUI from './AccountMappingUI';
 
 // ─── Settings ────────────────────────────────────────────────────────────────
-function CardForm({ card, isNew, theme, s, personNames, onSave, onCancel }) {
+function CardForm({ card, isNew, fromBank, theme, s, personNames, onSave, onCancel }) {
   const [form, setForm] = useState(card);
   const [busy, setBusy] = useState(false);
   const day = v => v ? Number(v) : null;
   return (
     <form onSubmit={async e => { e.preventDefault(); setBusy(true); await onSave(form); setBusy(false); }} style={{ padding: '0.75rem 0' }}>
       <Field label="Card name" theme={theme}><input style={s.input} required value={form.label} onChange={e => setForm({ ...form, label: e.target.value })} /></Field>
-      <div className="pair">
+      {/* Once the bank reports the statement, its dates win and there is nothing to type. */}
+      {!fromBank && <div className="pair">
         <Field label="Due day" theme={theme}><input style={s.input} type="number" required min="1" max="31" value={form.due_day || ''} onChange={e => setForm({ ...form, due_day: day(e.target.value) })} /></Field>
         <Field label="Statement closing day" theme={theme}><input style={s.input} type="number" min="1" max="31" value={form.statement_close_day || ''} onChange={e => setForm({ ...form, statement_close_day: day(e.target.value) })} /></Field>
-      </div>
+      </div>}
       <Field label="Paid from" theme={theme}>
         <select style={s.input} value={form.paid_from_bucket || 'live'} onChange={e => setForm({ ...form, paid_from_bucket: e.target.value })}>
           <option value="live">Live</option><option value="person1">{personNames.person1}</option><option value="person2">{personNames.person2}</option>
@@ -26,14 +27,17 @@ function CardForm({ card, isNew, theme, s, personNames, onSave, onCancel }) {
   );
 }
 
-export default function SettingsView({ theme, s, api, supabase, authFetch, session, config, cards, items, personNames, loadConfig, loadCards, loadItems, refreshAll, reloadAll, bucketLabel, onLock, unlockDays, showToast, themeMode, setThemeMode }) {
+export default function SettingsView({ theme, s, api, supabase, authFetch, session, config, cards, items, personNames, loadConfig, loadCards, loadItems, refreshAll, reloadAll, snapshot, attention, bucketLabel, onLock, unlockDays, showToast, themeMode, setThemeMode }) {
   const [form, setForm] = useState(null);
   // Percentages are stored as fractions (0.2) and edited as whole numbers (20).
   const toPct = v => Math.round(Number(v) * 10000) / 100;
   useEffect(() => { if (config) setForm({ person_1_name: config.person_1_name || '', person_2_name: config.person_2_name || '', cushion: config.cushion ?? '', give: toPct(config.split_give ?? 0.2), save: toPct(config.split_save ?? 0.15) }); }, [config]);
   const [editing, setEditing] = useState(null);     // card_id, or 'new'
-  const [mapping, setMapping] = useState(false);    // looking up accounts is a paid bank call, so only on request
+  const [mapping, setMapping] = useState(false);
   const [mapKey, setMapKey] = useState(0);
+  const [fees, setFees] = useState(null);
+  useEffect(() => { api('bank_fees').then(j => setFees(j.fees)).catch(console.error); }, [snapshot]);
+  const ISSUE = { login: ['Needs you to sign in again', 'Sign in'], consent: ['Statements not shared', 'Allow'] };
   const [saving, setSaving] = useState(false);
 
   const saveConfig = async (e) => {
@@ -89,7 +93,7 @@ export default function SettingsView({ theme, s, api, supabase, authFetch, sessi
           <h2 style={s.label}>Cards</h2>
           <div className="divided" style={{ ...s.card, padding: '0 1rem' }}>
             {cards.map(c => editing === c.card_id
-              ? <CardForm key={c.card_id} card={c} theme={theme} s={s} personNames={personNames} onSave={saveCard} onCancel={() => setEditing(null)} />
+              ? <CardForm key={c.card_id} card={c} fromBank={!!snapshot?.cards?.[c.card_id]?.last_statement} theme={theme} s={s} personNames={personNames} onSave={saveCard} onCancel={() => setEditing(null)} />
               : (
                 <div key={c.card_id} style={s.row}>
                   <Dot card color={cardColor(theme, c)} />
@@ -111,11 +115,14 @@ export default function SettingsView({ theme, s, api, supabase, authFetch, sessi
           <h2 className="side-top" style={s.label}>Banks</h2>
           <div className="divided" style={{ ...s.card, padding: '0 1rem' }}>
             {items.map(i => (
-              <div key={i.item_id} style={s.row}>
-                <div style={s.grow}><div style={{ fontWeight: 600 }}>{i.institution_name}</div><div style={s.hint}>Updated {relTime(i.last_synced)}</div></div>
+              <div key={i.item_id} style={{ ...s.row, flexWrap: 'wrap' }}>
+                <div style={{ ...s.grow, minWidth: 140 }}><div style={{ fontWeight: 600 }}>{i.institution_name}</div>
+                  <div style={{ ...s.hint, ...(ISSUE[attention[i.item_id]] ? { color: theme.warning } : {}) }}>{ISSUE[attention[i.item_id]]?.[0] || `Checked ${relTime(i.last_synced)}`}</div></div>
+                {ISSUE[attention[i.item_id]] && <PlaidLink s={s} authFetch={authFetch} itemId={i.item_id} label={ISSUE[attention[i.item_id]][1]} onSuccess={async () => { showToast(`${i.institution_name} is connected. Updating…`); await refreshAll(true); showToast('Up to date'); }} />}
                 <button style={{ ...s.linkBtn, color: theme.danger }} aria-label={`Disconnect ${i.institution_name}`} onClick={() => removeItem(i)}>Disconnect</button>
               </div>
             ))}
+            {fees && <div style={s.row}><span style={s.grow}>Estimated bank fees this month</span><span style={s.num}>{fmt(fees.estimate)}</span></div>}
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, padding: '0.75rem 0' }}>
               <PlaidLink s={s} authFetch={authFetch} onSuccess={async () => { showToast('Connected. Now assign its accounts.'); await loadItems(); setMapping(true); setMapKey(k => k + 1); }} />
               {items.length > 0 && !mapping && <button style={s.secondaryBtn} onClick={() => setMapping(true)}>Assign accounts</button>}

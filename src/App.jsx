@@ -170,23 +170,26 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
   const loadFlow = useCallback(async () => { const { data } = await supabase.from('flow_lines').select('*'); setFlowLines(data || []); }, []);
   const loadOwed = useCallback(async () => { try { const r = await authFetch(`${API_URL}/api/payoff/reimbursements`); if (r.ok) setOwed(await r.json()); } catch {} }, []);
 
-  // Returns true when the banks actually sent something new (not throttled).
-  const sync = useCallback(async (force = false) => {
+  // Returns true when the banks were actually read (not throttled). `live` also asks for
+  // up-to-the-minute balances: those cost money, so only a tap does it and the server caps it.
+  const sync = useCallback(async (force = false, live = false) => {
     setSyncing(true);
     try {
-      const rs = await Promise.all([
-        authFetch(`${API_URL}/api/sync_transactions${force ? '?force=true' : ''}`, { method: 'POST' }),
-        authFetch(`${API_URL}/api/sync_balances${force ? '?force=true' : ''}`, { method: 'POST' }),
-      ]);
-      const js = await Promise.all(rs.map(r => r.json().catch(() => ({}))));
-      return force || js.some(j => j && !j.skipped);
-    } catch (e) { console.error(e); return false; }
+      // Transactions first, then balances, so a balance is never missing the transactions behind it.
+      const post = path => authFetch(`${API_URL}/api/${path}`, { method: 'POST' }).then(r => r.json().catch(() => ({})));
+      const txns = await post(`sync_transactions${force ? '?force=true' : ''}`);
+      if (txns.skipped) return false;
+      const bal = await post(`sync_balances?${live ? 'live=true' : 'force=true'}`);
+      if (live && bal.live === 'limit') showToast("This month's live checks are used up. These are your bank's latest numbers.");
+      else if (live && (!bal.success || bal.live === 'failed')) showToast("Couldn't check your banks. Try again in a minute.");
+      return true;
+    } catch (e) { console.error(e); if (live) showToast("Couldn't check your banks. Try again in a minute."); return false; }
     finally { setSyncing(false); }
   }, []);
 
   const [loadError, setLoadError] = useState('');
   const toastTimer = useRef(null);
-  const refreshAll = useCallback(async (force = false) => {
+  const refreshAll = useCallback(async (force = false, live = false) => {
     setLoadError('');
     try {
       // Database reads all at once; card summaries start as soon as the card list arrives.
@@ -194,7 +197,7 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
       await Promise.all([cardsP, loadItems(), loadSnapshot(), loadOwed(), loadFlow(), cardsP.then(c => loadSummaries(c))]);
     } catch (e) { console.error(e); setLoadError(e.message || 'Could not load'); }
     setLoaded(true);
-    const changed = await sync(force);                                                 // then talk to Plaid, in the background
+    const changed = await sync(force, live);                                                 // then talk to Plaid, in the background
     if (!changed) return;                                                              // throttled: nothing new, skip the re-read
     try {
       // Let Flip tick off bills and repayments the bank now shows, then re-read everything.
@@ -217,14 +220,17 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
   }, [view]);
 
   const showToast = (t) => { setToast(t); clearTimeout(toastTimer.current); toastTimer.current = setTimeout(() => setToast(''), 3000); };
-  const lastSynced = items.reduce((m, i) => i.last_synced && (!m || i.last_synced > m) ? i.last_synced : m, null);
+  // Balances are only as fresh as the oldest one on screen.
+  const meta = snapshot?.cards?._meta || {};
+  const ages = Object.values(meta.as_of || {});
+  const balancesAsOf = ages.length && ages.every(Boolean) ? ages.reduce((a, b) => new Date(a) < new Date(b) ? a : b) : null;
 
   const loadProblem = loadError && <Problem s={s} onRetry={() => refreshAll(false)}>Couldn't reach Flip.{cards.length ? ' These are the last saved numbers.' : ''}</Problem>;
   const reloadCard = async c => { const got = await loadSummaries([c]); if (!got[c.card_id]) throw new Error('Could not reload the card'); };
   // After a settings change that affects the math (percentages, cushion, due days, rules).
   const reloadAll = async () => { try { await loadSummaries(await loadCards()); } catch (e) { console.error(e); } };
   const onLock = () => { try { localStorage.removeItem(UNLOCK_KEY); } catch {} clearCache(); supabase.auth.signOut(); };
-  const shared = { theme, s, api, supabase, authFetch, session, config, cards, items, summaries, snapshot, owed, flowLines, loaded, loadProblem, syncing, lastSynced, personNames, bucketLabel, bucketColor,
+  const shared = { theme, s, api, supabase, authFetch, session, config, cards, items, summaries, snapshot, owed, flowLines, loaded, loadProblem, syncing, balancesAsOf, attention: meta.attention || {}, personNames, bucketLabel, bucketColor,
     refreshAll, reloadCard, reloadAll, loadConfig, loadCards, loadItems, loadOwed, loadFlow, showToast, go, route };
 
   const tab = view === 'transactions' ? 'spending' : view;

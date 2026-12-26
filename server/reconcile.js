@@ -28,9 +28,27 @@ export function spotMoves(transfers, txns) {
   });
 }
 
+// A live balance can be newer than the transactions behind it. `rise` is how far the paying
+// account has moved since the bank's last full update. If that is exactly some of the moves we are
+// waiting for (and/or the card payment going out), they happened. If it is not, only `unexplained`
+// is reported so the caller can avoid counting that money twice.
+export function explainRise(moves, rise, amount, date) {
+  if (!Number.isFinite(rise) || Math.abs(rise) <= 1) return { moves, paid: false, unexplained: 0 };
+  const open = moves.map((m, i) => ({ m, i })).filter(x => x.m.status !== 'done').slice(0, 8);
+  for (const out of [0, amount]) for (let mask = 0; mask < 1 << open.length; mask++) {
+    const hit = open.filter((_, k) => mask & (1 << k));
+    if ((!hit.length && !out) || Math.abs(hit.reduce((n, x) => n + x.m.amount, 0) - out - rise) > 0.5) continue;
+    const done = new Set(hit.map(x => x.i));
+    return { moves: moves.map((m, i) => done.has(i) ? { ...m, status: 'done', date } : m), paid: out > 0, unexplained: 0 };
+  }
+  return { moves, paid: false, unexplained: Math.max(0, rise) };
+}
+
 // The payment for a statement, seen on the card or leaving the account that pays it.
-export function spotPayment({ cardId, payingBucket, amount, charges, after, txns }) {
+export function spotPayment({ cardId, payingBucket, amount, charges, after, txns, bank }) {
   if (!(amount > 0)) return null;
+  // The card itself says a payment arrived after this statement and covered it.
+  if (bank?.paid_on > after && bank.paid >= amount - 1) return { status: 'done', date: bank.paid_on, amount: bank.paid, seen_on: 'card' };
   const pays = txns.filter(t => t.date > after && /CREDIT_CARD_PAYMENT/.test(detailed(t)));
   const onCard = pays.filter(t => Number(t.amount) < 0 && [cardId, `${cardId}_total`].includes(t.app_account_type));
   const fromAccount = pays.filter(t => Number(t.amount) > 0 && transferTypes(payingBucket).includes(t.app_account_type));

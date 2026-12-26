@@ -45,6 +45,7 @@ This is Mat's personal project. He is learning web development — **always expl
 │   └── flexible-accounts-migration.sql ← Flexible accounts: credit_cards table, JSONB columns, data migration
 ├── server/
 │   ├── index.js           ← Express backend (Plaid API, auth, consent, transactions)
+│   ├── bank.js           ← Every Plaid read, what it costs, and the monthly cap
 │   ├── payoff.js          ← Card statements, sorting charges into buckets, monthly spending
 │   └── reconcile.js       ← Watches the bank: spots transfers, card payments, bills and repayments
 ├── public/                ← App icon
@@ -60,7 +61,7 @@ This is Mat's personal project. He is learning web development — **always expl
 │       ├── PlanView.jsx         ← Where paychecks go. Its Live lines ARE the Live plan
 │       ├── SettingsView.jsx     ← Give/Save percentages, cards, banks, learned merchants
 │       ├── PlaidLink.jsx        ← Connect a bank
-│       └── AccountMappingUI.jsx ← Assign bank accounts to buckets (each open is a paid Plaid Balance call)
+│       └── AccountMappingUI.jsx ← Assign bank accounts to buckets (lookups are free)
 ├── shared/                ← (Phase 3) Shared financial logic — imported by both web and mobile
 │   ├── financial.js       ← Pure calculation functions (splits, paydays, bills, projections)
 │   ├── health.js          ← Health score engine
@@ -204,7 +205,7 @@ See **PLAN.md** for the full 8-phase MVP roadmap with detailed deliverables and 
 - **Dashboard** — Health score, safe-to-spend, budget health projections
 - **Accounts** — Account list with chart drill-down
 - **Plaid Integration** — Link flow (consent gate, no OTP), account mapping with auto-sync, balance sync (production)
-- **Transaction Sync** — Cursor-based incremental sync from Plaid, 4-hour throttle (Phase 1 complete)
+- **Transaction Sync** — Cursor-based incremental sync from Plaid, 1-hour throttle (Phase 1 complete)
 - **Transaction Read API** — Paginated, filterable endpoint for stored transactions (Phase 1 complete)
 - **Onboarding Flow (Phase 2, in progress)** — 10-step wizard: welcome slides → privacy → names → Plaid connect → account mapping → sync → done. Stored in `Onboarding.jsx`. Detects first-time users via `onboardingComplete === false && connectedAccounts.length === 0`.
 - **Name Parameterization** — All "Mat"/"Mara" UI strings replaced with `config.person1Name`/`config.person2Name` from `app_config`
@@ -414,7 +415,8 @@ User-defined credit cards with due dates and which bucket pays them.
 - `GET /api/balances` — Fetch current balances for all connected accounts
 - `GET /api/accounts/list` — List all Plaid accounts with details
 - `GET /api/accounts/with-mappings` — Get accounts with current app bucket mappings
-- `POST /api/sync_balances` — Sync balance snapshot to Supabase (1-hour throttle, `?force=true` bypasses)
+- `POST /api/sync_balances` — Read every bank and save a snapshot (`syncBanks` in server/bank.js). Free, 1-hour throttle, `?force=true` bypasses. `?live=true` adds a paid up-to-the-minute balance check, capped per month; returns `live: used | recent | limit | failed`
+- `GET /api/bank_fees` — This month's estimated Plaid bill and the limit
 - `DELETE /api/items/:item_id` — Delete a Plaid connection (revokes token first)
 
 ### Account Mapping
@@ -422,7 +424,7 @@ User-defined credit cards with due dates and which bucket pays them.
 - `POST /api/mappings` — Save account mappings (validates app_account_type)
 
 ### Transaction Sync & Read
-- `POST /api/sync_transactions` — Cursor-based incremental sync from Plaid (4-hour throttle, `?force=true` bypasses)
+- `POST /api/sync_transactions` — Cursor-based incremental sync from Plaid (1-hour throttle, `?force=true` bypasses)
   - First call: fetches ~2 years of history; subsequent: only new/modified/removed
   - Returns: `{ success, added, modified, removed }` or `{ skipped, next_sync_at }`
   - Auto-triggered after mapping save via `handleMappingSaved()` in App.jsx
@@ -474,13 +476,16 @@ User-defined credit cards with due dates and which bucket pays them.
 
 | Product | Rate | Notes |
 |---------|------|-------|
-| Balance | $0.10 per call | Used by `/api/balances`, `/api/sync_balances`, `/api/accounts/*` |
+| Balance | $0.10 per call | ONLY `syncBanks` with `live=true` may call it. Everything else uses the free `accountsGet` |
+| Liabilities (card statements) | about $0.20 per card/month, unconfirmed | Real statement balance, closing and due dates |
 | Transactions | $0.30 per account/month | Covers unlimited `/api/sync_transactions` calls |
 | Recurring Transactions | $0.15 per account/month | Planned for Phase 4 (`/api/transactions/recurring`) |
 | Transactions Refresh | $0.12 per call | Not yet used |
 
 - **Current accounts:** 8 total (5 checking + 3 credit cards) → ~$2.40/month for Transactions
-- **Cost controls:** Balance sync has 1-hour throttle, transaction sync has 4-hour throttle
+- **Cost controls (server/bank.js):** at most 20 live checks a month, and none once the estimate passes $10. Checks are counted before the call is made. The monthly per-account fees are fixed by how many accounts are connected, so code cannot cap them
+- **Bookkeeping:** `balance_snapshots.cards._meta` holds checks used, when each balance was true, and banks needing attention. `cards[id].last_statement` is the bank's own statement
+- **Statement amount order:** bank's figure, then what was typed in, then the charges added up. A blank balance means unknown, never $0
 - **Monitor usage:** Plaid Dashboard → Activity tab
 
 ## PUBLIC ROUTES (no login required)

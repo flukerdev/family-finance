@@ -9,6 +9,7 @@ import path from 'path';
 import crypto from 'crypto';
 import { fileURLToPath } from 'url';
 import payoffRouter from './payoff.js';
+import { syncBanks, bankFees } from './bank.js';
 import { registerFlowRoutes } from './flow.js';
 
 // Get the directory of the current file
@@ -252,22 +253,20 @@ app.use('/api', payoffRouter);
 // Create link token for Plaid Link
 app.post('/api/create_link_token', strictLimiter, async (req, res) => {
   try {
-    // Use 'transactions' which is commonly available
-    // 'auth' and 'balance' may have restrictions
-    const products = ['transactions'];
-
     const linkTokenConfig = {
-      user: {
-        client_user_id: req.userId,
-      },
+      user: { client_user_id: req.userId },
       client_name: 'Family Finance',
-      products: products,
       country_codes: ['US'],
       language: 'en',
+      // Asks permission for card statements now; nothing is billed until Flip first reads one.
+      additional_consented_products: ['liabilities'],
     };
-
-    // Note: No redirect_uri needed for Limited Production (non-OAuth banks only)
-    // OAuth banks require HTTPS redirect URIs and full production access
+    // With an item_id this repairs an existing connection (sign in again, or allow statements).
+    if (req.body?.item_id) {
+      const { data: item } = await req.supabase.from('plaid_items').select('access_token').eq('item_id', String(req.body.item_id)).maybeSingle();
+      if (!item) return res.status(404).json({ error: 'No such bank' });
+      linkTokenConfig.access_token = item.access_token;
+    } else linkTokenConfig.products = ['transactions'];
 
     const response = await req.plaidClient.linkTokenCreate(linkTokenConfig);
     res.json(response.data);
@@ -340,7 +339,7 @@ app.get('/api/balances', async (req, res) => {
     const allAccounts = [];
     for (const item of items) {
       try {
-        const response = await req.plaidClient.accountsBalanceGet({
+        const response = await req.plaidClient.accountsGet({
           access_token: item.access_token,
         });
         // Add institution info to each account
@@ -375,7 +374,7 @@ app.get('/api/accounts/list', async (req, res) => {
     const allAccounts = [];
     for (const item of items) {
       try {
-        const response = await req.plaidClient.accountsBalanceGet({
+        const response = await req.plaidClient.accountsGet({
           access_token: item.access_token,
         });
         for (const acc of response.data.accounts) {
@@ -406,269 +405,27 @@ app.get('/api/accounts/list', async (req, res) => {
 // and managed via the UI in Settings tab
 
 // Sync balances to Supabase balance_snapshots
+// Reads every bank and saves a snapshot (server/bank.js). Free unless ?live=true, which also asks
+// for up-to-the-minute balances and is capped per month.
 app.post('/api/sync_balances', async (req, res) => {
   try {
-    const force = req.query.force === 'true';
-
-    // Rate limit: skip saving a new snapshot if the most recent one is less than 1 hour old
-    // force=true bypasses this check (used after first mapping save)
-    if (!force) {
-      const { data: recentSnapshot } = await req.supabase
-        .from('balance_snapshots')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(1);
-
-      if (recentSnapshot && recentSnapshot.length > 0) {
-        const lastTime = new Date(recentSnapshot[0].created_at).getTime();
-        const oneHour = 60 * 60 * 1000;
-        if (Date.now() - lastTime < oneHour) {
-          return res.json({ success: true, snapshot: recentSnapshot[0], skipped: true, message: 'Recent snapshot exists' });
-        }
-      }
+    const live = req.query.live === 'true';
+    if (!live && req.query.force !== 'true') {
+      const { data: recent } = await req.supabase.from('balance_snapshots').select('created_at, cards').order('created_at', { ascending: false }).limit(1).maybeSingle();
+      // Snapshots from before statements were connected have no _meta: replace those right away.
+      if (recent?.cards?._meta && Date.now() - new Date(recent.created_at).getTime() < 60 * 60 * 1000) return res.json({ success: true, skipped: true });
     }
-
-    // Fetch all stored Plaid items
-    const { data: items, error: itemsError } = await req.supabase
-      .from('plaid_items')
-      .select('*');
-
-    if (itemsError) {
-      console.error('Error fetching items:', itemsError);
-      return res.status(500).json({ error: itemsError.message });
-    }
-
-    if (!items || items.length === 0) {
-      return res.json({ success: false, message: 'No connected accounts' });
-    }
-
-    // Fetch account mappings from database (select all columns including new flexible ones)
-    const { data: mappings } = await req.supabase
-      .from('account_mappings')
-      .select('*')
-      .eq('user_id', req.userId);
-
-    // Fetch credit_cards table for card metadata (label, paid_from_bucket, etc.)
-    const { data: creditCards } = await req.supabase
-      .from('credit_cards')
-      .select('*')
-      .eq('user_id', req.userId);
-
-    const creditCardLookup = {};
-    (creditCards || []).forEach(c => {
-      creditCardLookup[c.card_id] = c;
-    });
-
-    // Fetch app_config for split percentages (used for primary-mode accounts)
-    const { data: configRows } = await req.supabase
-      .from('app_config')
-      .select('*')
-      .limit(1);
-    const config = configRows?.[0] || {};
-
-    // Build a lookup: plaid_account_id → full mapping row
-    const mappingLookup = {};
-    (mappings || []).forEach(m => {
-      mappingLookup[m.plaid_account_id] = m;
-    });
-
-    // Fetch balances for all items
-    const allAccounts = [];
-    for (const item of items) {
-      try {
-        const response = await req.plaidClient.accountsBalanceGet({
-          access_token: item.access_token,
-        });
-        const accountsWithInstitution = response.data.accounts.map(acc => ({
-          ...acc,
-          institution_name: item.institution_name
-        }));
-        allAccounts.push(...accountsWithInstitution);
-      } catch (error) {
-        console.error(`Error fetching balances for item ${item.item_id}:`, error);
-      }
-    }
-
-    // ── Build JSONB snapshot objects ───────────────────────────────────────
-    // buckets: { give, save, live, person1, person2, ... } — checking/savings
-    // cards:   { blue: { total, statement }, gold: { total, statement }, ... }
-    const buckets = {};
-    const cards = {};
-
-    // ── Build legacy flat snapshot for backward compatibility ──────────────
-    // Still write old columns so existing frontend queries keep working.
-    const legacySnapshot = {
-      give: null, save: null, live: null, mat: null, mara: null,
-      blue_total: null, blue_statement: null,
-      gold_total: null, gold_statement: null,
-      discover_total: null, discover_statement: null,
-    };
-
-    let mappedCount = 0;
-
-    for (const account of allAccounts) {
-      const mapping = mappingLookup[account.account_id];
-      if (!mapping) continue;
-
-      const mode = mapping.mapping_mode;
-
-      // ── Fallback: old-style mapping (no mapping_mode set) ──────────────
-      // If the row only has app_account_type (pre-migration data), use legacy logic.
-      if (!mode && mapping.app_account_type) {
-        const appType = mapping.app_account_type;
-        const balance = account.balances.current || 0;
-        const isCC = appType.includes('blue') || appType.includes('gold') || appType.includes('discover');
-
-        if (isCC) {
-          legacySnapshot[appType] = Math.abs(balance);
-          // Also populate cards JSONB using the card_id if available
-          if (mapping.card_id) {
-            if (!cards[mapping.card_id]) cards[mapping.card_id] = {};
-            cards[mapping.card_id].total = Math.abs(balance);
-          }
-        } else {
-          legacySnapshot[appType] = balance;
-          buckets[appType] = balance;
-        }
-        mappedCount++;
-        continue;
-      }
-
-      // ── New mapping modes ──────────────────────────────────────────────
-      if (mode === 'direct') {
-        // Direct: entire balance goes into one bucket
-        const balance = account.balances.current || 0;
-        const bucket = mapping.bucket;
-        buckets[bucket] = (buckets[bucket] || 0) + balance;
-
-        // Legacy column mapping: person1→mat, person2→mara
-        const legacyKey = bucket === 'person1' ? 'mat' : bucket === 'person2' ? 'mara' : bucket;
-        if (legacyKey in legacySnapshot) {
-          legacySnapshot[legacyKey] = (legacySnapshot[legacyKey] || 0) + balance;
-        }
-        mappedCount++;
-
-      } else if (mode === 'primary') {
-        // Primary: paycheck account — split balance across multiple buckets by percentage
-        // Splits come from app_config (split_give, split_save) and fixed live contributions
-        const balance = account.balances.current || 0;
-        const splitGive = parseFloat(config.split_give) || 0.20;
-        const splitSave = parseFloat(config.split_save) || 0.20;
-
-        // Apply percentage splits — these ADD to buckets (a primary account feeds multiple)
-        const giveAmount = balance * splitGive;
-        const saveAmount = balance * splitSave;
-        const remainder = balance - giveAmount - saveAmount;
-
-        buckets['give'] = (buckets['give'] || 0) + giveAmount;
-        buckets['save'] = (buckets['save'] || 0) + saveAmount;
-        // Remainder split evenly to live for now (frontend can refine further)
-        buckets['live'] = (buckets['live'] || 0) + remainder;
-
-        // Legacy: add to flat columns
-        legacySnapshot['give'] = (legacySnapshot['give'] || 0) + giveAmount;
-        legacySnapshot['save'] = (legacySnapshot['save'] || 0) + saveAmount;
-        legacySnapshot['live'] = (legacySnapshot['live'] || 0) + remainder;
-        mappedCount++;
-
-      } else if (mode === 'credit_card') {
-        // Credit card: Plaid reports CC balances as negative (money owed), we store positive
-        const totalBalance = Math.abs(account.balances.current || 0);
-        // Statement balance: Plaid's limit_amount is not reliable for statement; use
-        // balances.limit as a proxy if available, otherwise fall back to current balance.
-        // The most accurate source is account.balances.last_statement_balance when Plaid provides it.
-        const statementBalance = Math.abs(
-          account.balances.last_statement_balance
-          ?? account.balances.current
-          ?? 0
-        );
-
-        const cardId = mapping.card_id;
-        if (cardId) {
-          cards[cardId] = { total: totalBalance, statement: statementBalance };
-
-          // Legacy column mapping: blue/gold/discover
-          if (cardId === 'blue') {
-            legacySnapshot['blue_total'] = totalBalance;
-            legacySnapshot['blue_statement'] = statementBalance;
-          } else if (cardId === 'gold') {
-            legacySnapshot['gold_total'] = totalBalance;
-            legacySnapshot['gold_statement'] = statementBalance;
-          } else if (cardId === 'discover') {
-            legacySnapshot['discover_total'] = totalBalance;
-            legacySnapshot['discover_statement'] = statementBalance;
-          }
-        }
-        mappedCount++;
-      }
-    }
-
-    // Check if any accounts are mapped
-    if (mappedCount === 0) {
-      return res.json({
-        success: false,
-        message: 'No accounts mapped. Go to Settings to configure account mappings.',
-        accounts: allAccounts.map(a => ({ id: a.account_id, name: a.name, institution: a.institution_name, balance: a.balances.current }))
-      });
-    }
-
-    // ── Build the merged snapshot ──────────────────────────────────────────
-    // Remove null values from legacySnapshot so we only overwrite what we mapped
-    const filteredLegacy = {};
-    for (const [key, value] of Object.entries(legacySnapshot)) {
-      if (value !== null) {
-        filteredLegacy[key] = value;
-      }
-    }
-
-    // Get the most recent snapshot so we can merge (preserve unmapped old values)
-    const { data: currentSnapshot } = await req.supabase
-      .from('balance_snapshots')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(1);
-
-    const prev = currentSnapshot?.[0] || {};
-
-    // Merge legacy flat columns: old values first, then overwrite with new mapped values
-    const mergedSnapshot = {
-      ...filteredLegacy,
-    };
-
-    // Dual-write: include JSONB columns if they have data
-    // Only include buckets/cards if we actually built them (avoids overwriting with empty objects)
-    if (Object.keys(buckets).length > 0) {
-      // Merge with previous JSONB buckets so unmapped buckets aren't lost
-      mergedSnapshot.buckets = { ...(prev.buckets || {}), ...buckets };
-    }
-    if (Object.keys(cards).length > 0) {
-      mergedSnapshot.cards = { ...(prev.cards || {}), ...cards };
-    }
-
-    mergedSnapshot.user_id = req.userId;
-
-    // Save to Supabase
-    const { data, error } = await req.supabase
-      .from('balance_snapshots')
-      .insert(mergedSnapshot)
-      .select();
-
-    if (error) {
-      console.error('Error saving snapshot:', error);
-      return res.status(500).json({ error: error.message });
-    }
-
-    // Update last_synced for all items
-    await req.supabase
-      .from('plaid_items')
-      .update({ last_synced: new Date().toISOString() })
-      .neq('id', 0);
-
-    res.json({ success: true, snapshot: data[0], mapped: mappedCount, total: allAccounts.length });
+    const result = await syncBanks({ supabase: req.supabase, plaid: req.plaidClient, userId: req.userId, live });
+    res.json({ success: !!result.snapshot, ...result });
   } catch (error) {
-    console.error('Error syncing balances:', error);
+    console.error('Error syncing balances:', error.message);
     res.status(500).json({ error: error.message });
   }
+});
+
+app.get('/api/bank_fees', async (req, res) => {
+  try { res.json({ fees: await bankFees(req.supabase) }); }
+  catch (error) { console.error('GET /api/bank_fees', error); res.status(500).json({ error: error.message }); }
 });
 
 // Delete a connected item — revokes Plaid token first, then removes from DB
@@ -879,7 +636,7 @@ app.get('/api/accounts/with-mappings', async (req, res) => {
     const allAccounts = [];
     for (const item of items) {
       try {
-        const response = await req.plaidClient.accountsBalanceGet({
+        const response = await req.plaidClient.accountsGet({
           access_token: item.access_token,
         });
         for (const acc of response.data.accounts) {
@@ -1013,7 +770,7 @@ app.post('/api/sync_transactions', async (req, res) => {
 
     // ── Step 1: Check 4-hour throttle ──────────────────────────────────────
     // Look at the most recently updated cursor for this user.
-    // If it was updated less than 4 hours ago, skip the sync.
+    // If it was updated less than an hour ago, skip the sync. Reading transactions costs nothing extra.
     // force=true bypasses this check (used after first mapping save)
     if (!force) {
       const { data: recentCursors } = await req.supabase
@@ -1024,9 +781,9 @@ app.post('/api/sync_transactions', async (req, res) => {
 
       if (recentCursors && recentCursors.length > 0) {
         const lastSync = new Date(recentCursors[0].updated_at).getTime();
-        const fourHours = 4 * 60 * 60 * 1000;
-        if (Date.now() - lastSync < fourHours) {
-          const nextSyncAt = new Date(lastSync + fourHours).toISOString();
+        const oneHour = 60 * 60 * 1000;
+        if (Date.now() - lastSync < oneHour) {
+          const nextSyncAt = new Date(lastSync + oneHour).toISOString();
           return res.json({
             success: true,
             skipped: true,

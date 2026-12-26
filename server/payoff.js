@@ -16,7 +16,7 @@
 
 import { Router } from 'express';
 import { monthly } from '../src/flow.js';
-import { spotMoves, spotPayment, reconcile } from './reconcile.js';
+import { spotMoves, spotPayment, explainRise, reconcile } from './reconcile.js';
 
 const router = Router();
 
@@ -340,6 +340,18 @@ async function buildPayoff(supabase, cardId, query = {}) {
     if (!card) return null;
 
     const computed = statementWindow(card);
+    const { data: snap } = await supabase.from('balance_snapshots').select('buckets, cards, created_at').order('created_at', { ascending: false }).limit(1).maybeSingle();
+    const snapCard = snap?.cards?.[cardId] || null, meta = snap?.cards?._meta || {};
+    // The bank's own statement, once it matches the cycle we are looking at. Right after a closing
+    // date the bank can lag a day, and until then the charges are added up instead.
+    const last = snapCard?.last_statement;
+    const bank = last && Math.abs(parse(last.issued) - parse(computed.end)) <= 3 * 86400000 ? last : null;
+    if (bank) {
+      computed.end = bank.issued;
+      const gap = bank.previous_issued ? Math.round((parse(bank.issued) - parse(bank.previous_issued)) / 86400000) : 0;
+      if (gap >= 15 && gap <= 62) computed.start = addDays(bank.previous_issued, 1);
+      if (bank.due && bank.due > bank.issued) computed.due = bank.due;
+    }
     const dateRe = /^\d{4}-\d{2}-\d{2}$/;
     let start = dateRe.test(query.start || '') ? query.start : computed.start;
     let end = dateRe.test(query.end || '') ? query.end : computed.end;
@@ -350,11 +362,10 @@ async function buildPayoff(supabase, cardId, query = {}) {
     const { data: priorRows } = await supabase.from('payoffs').select('*').eq('card_id', cardId)
       .gte('period_end', addDays(end, -3)).lte('period_end', addDays(end, 3)).order('period_end', { ascending: false }).limit(1);
     const prior = priorRows?.[0] || null;
-    if (prior && !query.start && !query.end) { start = prior.period_start; end = prior.period_end; }
+    if (prior && !bank && !query.start && !query.end) { start = prior.period_start; end = prior.period_end; }
 
-    const [{ data: txns, error: txnErr }, { data: snap }, { data: cfg }] = await Promise.all([
+    const [{ data: txns, error: txnErr }, { data: cfg }] = await Promise.all([
       cardTxnQuery(supabase, cardId, start, end),
-      supabase.from('balance_snapshots').select('buckets, cards, created_at').order('created_at', { ascending: false }).limit(1).maybeSingle(),
       supabase.from('app_config').select('cushion, split_give, split_save').order('created_at', { ascending: false }).limit(1).maybeSingle(),
     ]);
     if (txnErr) throw new Error(txnErr.message);
@@ -373,48 +384,47 @@ async function buildPayoff(supabase, cardId, query = {}) {
     const transfers = routed.plan;
     const canFront = rawTransfers.some(t => SLOW_SOURCES.includes(t.from));
 
-    // Statement amount: what you typed from the statement > Plaid's statement balance > window total.
-    // Window totals go by transaction date and can miss credits that Amex posted to a different
-    // statement, so the difference is attributed to the paying bucket rather than hidden.
-    const snapCard = snap?.cards?.[cardId] || null;
-    // The bank only reports the latest statement, so never use it for an older one.
-    const plaidStatement = start >= computed.start && snapCard && snapCard.statement != null && snapCard.statement !== snapCard.total ? snapCard.statement : null;
+    // Statement amount: the bank's own figure > what you typed > the charges added up.
+    // Any gap between the statement and the charges is attributed to the paying bucket, not hidden.
+    const bankStatement = bank && !query.start && !query.end ? bank.balance : null;   // the bank only reports the latest one
     const enteredStatement = prior?.statement_amount != null ? Number(prior.statement_amount) : null;
-    const statementAmount = enteredStatement ?? plaidStatement ?? total;
-    const statementSource = enteredStatement != null ? 'entered' : plaidStatement != null ? 'plaid' : 'window';
+    const statementAmount = bankStatement ?? enteredStatement ?? total;
+    const statementSource = bankStatement != null ? 'bank' : enteredStatement != null ? 'entered' : 'window';
     const difference = num(statementAmount - total);
     const payingBalance = snap?.buckets?.[payingBucket] ?? null;
     // What has already happened at the bank since this statement closed.
     const { data: since } = await supabase.from('transactions').select('plaid_transaction_id, date, amount, name, merchant_name, app_account_type, personal_finance_category, pending')
       .gte('date', end).lte('date', addDays(end, 60)).order('date', { ascending: true });
-    const tracked = spotMoves(transfers, since || []);
-    const payment = spotPayment({ cardId, payingBucket, amount: statementAmount, charges: total, after: end, txns: since || [] });
+    const spotted = spotMoves(transfers, since || []);
+    const asOf = meta.as_of?.[payingBucket] || null, current = !query.start && !query.end;
+    const isLive = current && asOf && asOf === meta.live_at && meta.base?.[payingBucket] != null;
+    const { moves: tracked, paid: leftAccount, unexplained } = explainRise(spotted, isLive ? num(payingBalance - meta.base[payingBucket]) : 0, statementAmount, isLive ? asOf.slice(0, 10) : null);
+    const payment = spotPayment({ cardId, payingBucket, amount: statementAmount, charges: total, after: end, txns: since || [], bank: current ? bank : null })
+      || (leftAccount ? { status: 'pending', date: asOf.slice(0, 10), amount: statementAmount, seen_on: 'account' } : null);
     // Money that already arrived is in the balance, so only count what is still to come.
-    const transfersIn = num(tracked.filter(t => t.status !== 'done').reduce((s, t) => s + t.amount, 0));
+    const transfersIn = num(Math.max(0, tracked.filter(t => t.status !== 'done').reduce((s, t) => s + t.amount, 0) - unexplained));
     const cushion = Number(cfg?.cushion ?? 0);
     const afterPayment = payingBalance != null ? num(payingBalance + transfersIn - statementAmount) : null;
     const daysUntilDue = computed.due ? Math.round((parse(computed.due) - parse(todayLocal())) / 86400000) : null;
     const needsReview = allocated.filter(t => t.needs_review);
 
     const linked = !!(card.plaid_account_id) || list.length > 0;
-    // The balance sync falls back to the current balance when Plaid has no last_statement_balance,
-    // so statement === total means "unknown", not "statement equals current".
     return {
-      statement: { amount: statementAmount, source: statementSource, difference, entered: enteredStatement, plaid: plaidStatement },
+      statement: { amount: statementAmount, source: statementSource, difference, entered: enteredStatement },
       readiness: {
         paying_balance: payingBalance, transfers_in: transfersIn, after_payment: afterPayment, cushion,
         shortfall: afterPayment != null ? Math.max(0, num(cushion - afterPayment)) : null,
         short: afterPayment != null && afterPayment < 0,
         below_cushion: afterPayment != null && afterPayment >= 0 && afterPayment < cushion,
         days_until_due: daysUntilDue,
-        balances_as_of: snap?.created_at || null,
+        balances_as_of: asOf || snap?.created_at || null,
       },
       routing: { front_from: frontFrom, can_front: canFront, slow_sources: SLOW_SOURCES, reimbursements: routed.reimbursements },
       needs_review_count: needsReview.length,
       needs_review_ids: needsReview.map(t => t.plaid_transaction_id),
       payments: payments.map(t => ({ date: t.date, amount: Math.abs(Number(t.amount)), name: t.merchant_name || t.name })),
       card,
-      period: { start, end, due: prior?.due_date || computed.due, computed: start === computed.start && end === computed.end, pinned: !!prior },
+      period: { start, end, due: bank ? computed.due : prior?.due_date || computed.due, computed: start === computed.start && end === computed.end, pinned: !!prior },
       paying_bucket: payingBucket,
       reimbursed_split: reimbursedSplit,
       transactions: allocated,
@@ -423,9 +433,7 @@ async function buildPayoff(supabase, cardId, query = {}) {
       transfers: tracked,
       payment,
       transactions_total: total,
-      statement_balance: plaidStatement,
       current_balance: snapCard?.total ?? null,
-      balance_as_of: snap?.created_at || null,
       // Paid means the bank shows it, or you said so by hand.
       completed: payment?.status === 'done' ? { ...(prior?.paid_at ? prior : {}), seen_on: payment.seen_on, paid_at: `${payment.date}T12:00:00Z`, statement_amount: payment.amount } : prior?.paid_at ? prior : null,
       linked,
