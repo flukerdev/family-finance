@@ -80,7 +80,7 @@ This is Mat's personal project. He is learning web development — **always expl
 
 ## Deployment
 - **Hosting:** Vercel, project `flip` under the flukerdev team, auto-deploys from GitHub `flukerdev/family-finance` main
-- **Production URL:** https://flipbudget.app (canonical). `family-finance-rouge.vercel.app` is the legacy hostname from the old matfluker account
+- **Production URL:** https://family-finance-five-nu.vercel.app. `flipbudget.app` is added to the project but NOT verified (needs the `_vercel` TXT records at Cloudflare), so it still serves an older Vercel project that has no password set. `family-finance-rouge.vercel.app` is the legacy hostname from the old matfluker account
 - **Backend:** the Express app in `server/index.js` is ALSO the production API. `api/index.js` imports and exports it, and `vercel.json` rewrites `/api/(.*)` to that function (60s max duration). Frontend and API share one origin, so `API_URL` defaults to `''` in production builds and `http://localhost:3001` in `vite` dev.
 - **Env vars live in the Vercel project** (Settings → Environment Variables), same names as the local `.env` below. Never commit `.env`.
 - **SPA routing:** `vercel.json` rewrites every non-/api path to `index.html`
@@ -120,6 +120,8 @@ ALLOWED_ORIGINS=<extra-cors-origins>  # optional, comma-separated URLs
 
 ## UI RULES
 - Flip never asks anyone to mark something as done. It watches the bank (`server/reconcile.js`) and updates itself. The only manual override sits under "Something look wrong?".
+- A transfer is checked off only when the money arrived in the right account, and one transaction can only check off one move (`spotAcross`). Paid statements keep showing their moves, so missed ones stay visible.
+- A bill says "Send" only when a person sends it (`sentByHand` in `src/flow.js`, read from "How it gets paid": Zelle, Venmo, check, or blank). Everything else is automatic and stays quiet unless it was missed.
 - Ask only when unsure. Show a bill only when a person has to act on it.
 - Show it before you write it: a bar or a check beats a sentence.
 - Colors come from theme tokens in `src/theme.js`. Never hardcode hex values.

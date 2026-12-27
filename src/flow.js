@@ -96,12 +96,19 @@ export function upcoming(lines, today = todayNY(), days = 45) {
     .sort((a, b) => a.next_due.localeCompare(b.next_due));
 }
 
+// Does a person have to send this one? Read from "How it gets paid": Zelle, Venmo, a check and so on
+// mean yes, blank means yes, and anything else ("Drafts from Save", "Schwab pulls") runs by itself.
+export const sentByHand = l => {
+  const how = (l.paid_how || '').trim();
+  return !how || (!/auto|draft|pull/i.test(how) && /zelle|venmo|cash|paypal|\bchecks?\b|\bsend|\bmail|by hand/i.test(how));
+};
+
 // The only bills worth interrupting you for. Autopay stays quiet unless the account can't cover it
 // or the payment never showed up; anything you send yourself appears ten days ahead.
 export function billsNeedingYou(lines, balances = {}, today = todayNY()) {
   const days = iso => Math.round((new Date(`${iso}T00:00:00`) - new Date(`${today}T00:00:00`)) / 86400000);
   return upcoming(lines, today, 10).map(l => {
-    const d = days(l.next_due), auto = /auto/i.test(l.paid_how || ''), has = balances?.[l.bucket];
+    const d = days(l.next_due), auto = !sentByHand(l), has = balances?.[l.bucket];
     if (auto && d < -5) return { ...l, why: 'missing', days: d };
     if (auto && d >= 0 && has != null && Number(has) < Number(l.amount)) return { ...l, why: 'short', short: Number(l.amount) - Number(has), days: d };
     return auto ? null : { ...l, why: 'send', days: d };

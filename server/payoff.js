@@ -16,7 +16,7 @@
 
 import { Router } from 'express';
 import { monthly } from '../src/flow.js';
-import { spotMoves, spotPayment, explainRise, reconcile } from './reconcile.js';
+import { spotAcross, spotPayment, explainRise, reconcile, transferTypes } from './reconcile.js';
 
 const router = Router();
 
@@ -335,6 +335,42 @@ router.get('/payoff/history', async (req, res) => {
 const isPayment = t => Number(t.amount) < 0 && /CREDIT_CARD_PAYMENT|^TRANSFER_IN/.test(pfc(t)?.detailed || '');
 
 // Returns null when the card does not exist.
+// Did Save front the Marriage Starter money? Before a statement is paid that is a small note on the
+// saved row; afterwards the row holds the finished list of moves.
+const frontedBy = saved => Array.isArray(saved?.transfers) ? saved.transfers.find(t => t.kind === 'front')?.from || null : saved?.transfers?.front_from || null;
+
+const HISTORY = 6;   // statements shown on the bars
+
+// Which of this statement's moves the bank shows. Looks at the card's recent statements together,
+// so one transfer is never counted for two of them.
+async function trackMoves(supabase, card, view, { rules, votes, split }) {
+  const must = ({ data, error }) => { if (error) throw new Error(error.message); return data || []; };
+  const saved = await supabase.from('payoffs').select('period_start, period_end, transfers').eq('card_id', card.card_id).then(must);
+  const close = (a, b) => Math.abs(parse(a) - parse(b)) <= 5 * 86400000;
+  let w = statementWindow(card); const list = [];
+  for (let i = 0; i <= HISTORY; i++) {
+    const s = saved.find(p => p.period_end >= addDays(w.end, -3) && p.period_end <= addDays(w.end, 3));
+    if (!close(w.end, view.end)) list.push({ start: s?.period_start || w.start, end: s?.period_end || w.end, front: frontedBy(s) });
+    w = statementWindow(card, addDays(w.start, -1));
+  }
+  list.push(view);
+  list.sort((a, b) => a.end < b.end ? -1 : 1);
+
+  const from = list.reduce((m, x) => x.start < m ? x.start : m, view.start);
+  const accounts = ['give', 'save', 'live', 'person1', 'person2', 'marriage_starter'].flatMap(transferTypes);
+  const [charges, moved] = await Promise.all([
+    cardTxnQuery(supabase, card.card_id, from, list[list.length - 1].end).then(must),
+    supabase.from('transactions').select('plaid_transaction_id, date, amount, name, app_account_type, personal_finance_category, pending')
+      .in('app_account_type', accounts).gte('date', list[0].end).order('date', { ascending: false }).limit(1000).then(must),
+  ]);
+  const real = charges.filter(t => !t.pending && !isPayment(t)), ids = real.map(t => t.plaid_transaction_id), overrides = {};
+  for (let i = 0; i < ids.length; i += 200) must(await supabase.from('transaction_allocations').select('*').in('plaid_transaction_id', ids.slice(i, i + 200))).forEach(o => { overrides[o.plaid_transaction_id] = o; });
+  const payer = card.paid_from_bucket || 'live';
+  const statements = list.map(x => x === view ? view : { ...x, transfers: routeTransfers(buildTransfers(
+    allocateTransactions(real.filter(t => t.date >= x.start && t.date <= x.end), { rules, overrides, votes, defaultBucket: payer, cardId: card.card_id }), payer, split).transfers, x.front).plan });
+  return spotAcross(statements, moved.reverse())[statements.indexOf(view)];
+}
+
 async function buildPayoff(supabase, cardId, query = {}) {
     const card = await loadCard(supabase, cardId);
     if (!card) return null;
@@ -377,9 +413,9 @@ async function buildPayoff(supabase, cardId, query = {}) {
     const list = posted.filter(t => !isPayment(t));
     const { rules, overrides, votes } = await loadRulesAndOverrides(supabase, list.map(t => t.plaid_transaction_id));
     const allocated = allocateTransactions(list, { rules, overrides, votes, defaultBucket: payingBucket, cardId });
-    const { totals, transfers: rawTransfers, total, reimbursedSplit } = buildTransfers(allocated, payingBucket,
-      { give: cfg?.split_give != null ? Number(cfg.split_give) : undefined, save: cfg?.split_save != null ? Number(cfg.split_save) : undefined });
-    const frontFrom = prior && prior.transfers && !Array.isArray(prior.transfers) ? prior.transfers.front_from || null : null;
+    const split = { give: cfg?.split_give != null ? Number(cfg.split_give) : undefined, save: cfg?.split_save != null ? Number(cfg.split_save) : undefined };
+    const { totals, transfers: rawTransfers, total, reimbursedSplit } = buildTransfers(allocated, payingBucket, split);
+    const frontFrom = frontedBy(prior);
     const routed = routeTransfers(rawTransfers, frontFrom);
     const transfers = routed.plan;
     const canFront = rawTransfers.some(t => SLOW_SOURCES.includes(t.from));
@@ -395,7 +431,10 @@ async function buildPayoff(supabase, cardId, query = {}) {
     // What has already happened at the bank since this statement closed.
     const { data: since } = await supabase.from('transactions').select('plaid_transaction_id, date, amount, name, merchant_name, app_account_type, personal_finance_category, pending')
       .gte('date', end).lte('date', addDays(end, 60)).order('date', { ascending: true });
-    const spotted = spotMoves(transfers, since || []);
+    const spotted = await trackMoves(supabase, card, { start, end, transfers }, { rules, votes, split });
+    // Money owed back to Save: the saved row knows whether it has landed.
+    const savedMoves = Array.isArray(prior?.transfers) ? prior.transfers : [];
+    const paybacks = routed.reimbursements.map(r => { const m = savedMoves.find(t => t.kind === 'reimbursement' && t.from === r.from); return m ? { ...r, status: m.status, date: m.done_at?.slice(0, 10) } : r; });
     const asOf = meta.as_of?.[payingBucket] || null, current = !query.start && !query.end;
     const isLive = current && asOf && asOf === meta.live_at && meta.base?.[payingBucket] != null;
     const { moves: tracked, paid: leftAccount, unexplained } = explainRise(spotted, isLive ? num(payingBalance - meta.base[payingBucket]) : 0, statementAmount, isLive ? asOf.slice(0, 10) : null);
@@ -419,7 +458,7 @@ async function buildPayoff(supabase, cardId, query = {}) {
         days_until_due: daysUntilDue,
         balances_as_of: asOf || snap?.created_at || null,
       },
-      routing: { front_from: frontFrom, can_front: canFront, slow_sources: SLOW_SOURCES, reimbursements: routed.reimbursements },
+      routing: { front_from: frontFrom, can_front: canFront, slow_sources: SLOW_SOURCES, reimbursements: paybacks },
       needs_review_count: needsReview.length,
       needs_review_ids: needsReview.map(t => t.plaid_transaction_id),
       payments: payments.map(t => ({ date: t.date, amount: Math.abs(Number(t.amount)), name: t.merchant_name || t.name })),
@@ -457,9 +496,9 @@ router.get('/payoff/:card_id/statements', async (req, res) => {
     const cardId = req.params.card_id, card = await loadCard(req.supabase, cardId);
     if (!card) return res.status(404).json({ error: 'No such card' });
     const windows = []; let w = statementWindow(card);
-    for (let i = 0; i < 6; i++) { windows.unshift({ start: w.start, end: w.end }); w = statementWindow(card, addDays(w.start, -1)); }
+    for (let i = 0; i < HISTORY; i++) { windows.unshift({ start: w.start, end: w.end }); w = statementWindow(card, addDays(w.start, -1)); }
     const [{ data: txns, error }, { data: saved }] = await Promise.all([
-      cardTxnQuery(req.supabase, cardId, windows[0].start, windows[5].end),
+      cardTxnQuery(req.supabase, cardId, windows[0].start, windows[HISTORY - 1].end),
       req.supabase.from('payoffs').select('period_start, period_end, statement_amount').eq('card_id', cardId),
     ]);
     if (error) throw new Error(error.message);

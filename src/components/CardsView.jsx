@@ -125,6 +125,10 @@ function CardPanel({ theme, s, api, card, summaries, loaded, reloadCard, bucketL
   const payer = owner(data.paying_bucket);
   const toSort = data.transactions.filter(t => t.needs_review);
   const owes = !paid && !range && st.amount > 0;   // there is something to do for this statement
+  const paidBack = paid ? (routing?.reimbursements || []).map(r => ({ ...r, status: r.status === 'done' ? 'done' : 'waiting' })) : [];
+  const moves = [...transfers, ...paidBack];
+  const showMoves = owes || moves.length > 0;       // kept after paying, so you can see what was moved and what was missed
+  const missing = moves.some(t => t.status !== 'done');
   const base = { card_id: id, period_start: period.start, period_end: period.end, due_date: period.due };
   // Every pick also teaches Flip that merchant, so it asks less next month.
   const allocate = (txn, bucket) => api('payoff/allocate', { plaid_transaction_id: txn.plaid_transaction_id, bucket, card_id: null });
@@ -139,18 +143,18 @@ function CardPanel({ theme, s, api, card, summaries, loaded, reloadCard, bucketL
           <Verdict {...{ theme, s, data, range, bucketLabel }} />
           {owes && <Gauge {...{ theme, s, data, payer, bucketColor, bucketLabel }} />}
 
-          {!paid && toSort.length > 0 && <button onClick={() => setSorting(true)} style={{ ...s.primaryBtn, width: '100%', marginBottom: '1rem' }}>Sort {toSort.length} new charge{toSort.length === 1 ? '' : 's'}</button>}
+          {toSort.length > 0 && <button onClick={() => setSorting(true)} style={{ ...s.primaryBtn, width: '100%', marginBottom: '1rem' }}>Sort {toSort.length} {range || paid ? '' : 'new '}charge{toSort.length === 1 ? '' : 's'}</button>}
 
-          {owes && <div style={{ ...s.card, padding: '0.25rem 1rem' }}>
+          {showMoves && <div style={{ ...s.card, padding: '0.25rem 1rem' }}>
             <div className="divided">
-              {transfers.map((t, i) => <Step key={i} s={s} theme={theme} status={t.status} amount={t.amount} title={`${owner(t.from)} to ${owner(t.to)}`}
-                note={t.status === 'done' ? `Arrived ${fmtDate(t.date)}` : t.status === 'pending' ? 'On its way' : t.kind === 'front' ? `Covering for ${bucketLabel(t.fronted_for)}` : routing?.slow_sources?.includes(t.from) ? 'Takes days to clear' : ''} />)}
-              <Step s={s} theme={theme} status={payment?.status || 'waiting'} amount={st.amount} title={`Pay ${card.label}`} note={payment ? 'On its way' : `From ${payer}`} />
+              {moves.map((t, i) => <Step key={i} s={s} theme={theme} status={t.status} amount={t.amount} title={`${owner(t.from)} to ${owner(t.to)}`}
+                note={t.status === 'done' ? `Arrived ${fmtDate(t.date)}` : t.status === 'pending' ? 'On its way' : t.kind === 'reimbursement' ? `Pays ${bucketLabel(t.to)} back` : t.kind === 'front' ? `Covering for ${bucketLabel(t.fronted_for)}` : range || paid ? 'Not seen at the bank' : routing?.slow_sources?.includes(t.from) ? 'Takes days to clear' : ''} />)}
+              <Step s={s} theme={theme} status={paid ? 'done' : payment?.status || 'waiting'} amount={paid?.statement_amount ?? st.amount} title={`Pay ${card.label}`} note={paid ? `Paid ${fmtDate(String(paid.paid_at).slice(0, 10))}` : payment ? 'On its way' : `From ${payer}`} />
             </div>
             {split && <p style={s.hint}>Includes {fmt(split.total)} reimbursed through your paycheck.</p>}
-            {routing?.can_front && <button disabled={!!busy} onClick={() => setFront(!routing.front_from)} style={s.linkBtn}>{routing.front_from ? 'Use Marriage Starter directly' : 'Need the cash now? Use Save first'}</button>}
+            {owes && routing?.can_front && <button disabled={!!busy} onClick={() => setFront(!routing.front_from)} style={s.linkBtn}>{routing.front_from ? 'Use Marriage Starter directly' : 'Need the cash now? Use Save first'}</button>}
           </div>}
-          {owes && <p style={{ ...s.hint, margin: '0 0 1.5rem' }}>{transfers.length ? 'Make these at your bank. They check themselves off' : 'Do this at your bank. It checks itself off'} here once the bank shows {transfers.length ? 'them' : 'it'}.</p>}
+          {(owes || (showMoves && missing)) && <p style={{ ...s.hint, margin: '0 0 1.5rem' }}>{transfers.length ? 'Make these at your bank. They check themselves off' : 'Do this at your bank. It checks itself off'} here once the bank shows {transfers.length ? 'them' : 'it'}.</p>}
         </div>
 
         <div>
@@ -200,6 +204,7 @@ function Verdict({ theme, s, data, range, bucketLabel }) {
       {paid ? <div style={{ color: theme.textMuted }}>{fmt(paid.statement_amount)} on {fmtDay(String(paid.paid_at).slice(0, 10))}{paid.seen_on ? `, seen on the ${paid.seen_on === 'card' ? 'card' : `${bucketLabel(data.paying_bucket)} account`}` : ''}</div>
         : range ? <div style={{ color: theme.textMuted }}>{fmtDate(period.start)} to {fmtDate(period.end)}{st.amount > 0 ? '. No payment seen.' : ''}</div>
         : st.amount > 0 && <div style={{ color: dueColor(theme, rd.days_until_due) }}>{dueText(rd.days_until_due, period.due)}</div>}
+      {paid && left > 0 && <div style={{ color: theme.warning }}>{fmt(left)} still to move</div>}
       {!paid && !range && st.amount > 0 && !payment && rd.below_cushion && <div style={{ color: theme.warning }}>Leaves {fmt(rd.after_payment)}, under your {fmt(rd.cushion)} cushion</div>}
     </div>
   );

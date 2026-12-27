@@ -2,7 +2,7 @@
 // Flip never asks you to mark something done. It looks for the transaction instead.
 // Everything here is cautious: a move, payment or bill only counts when the amount matches.
 
-import { advance } from '../src/flow.js';
+import { advance, sentByHand } from '../src/flow.js';
 
 const detailed = t => { try { return JSON.parse(t.personal_finance_category || 'null')?.detailed || ''; } catch { return ''; } };
 const near = (a, b, within) => Math.abs(Math.abs(Number(a)) - Number(b)) <= within;
@@ -11,20 +11,46 @@ const day = (ymd, n) => { const d = new Date(`${ymd}T00:00:00Z`); d.setUTCDate(d
 export const transferTypes = b => ({ person1: ['person1', 'mat'], person2: ['person2', 'mara'] })[b] || [b];
 const isTransfer = t => /^TRANSFER/.test(detailed(t)) || /transfer|xfer|zelle/i.test(t.name || '');
 
+const daysApart = (a, b) => Math.abs(new Date(a) - new Date(b)) / 86400000;
+
 // Adds status to each transfer: 'waiting', 'pending' (the bank is processing it) or 'done'.
-// Looks for money leaving the one account or arriving in the other, and uses each transaction once.
-export function spotMoves(transfers, txns) {
-  const used = new Set();
+// Done means the money arrived in the right account. Money that only left is 'pending' for a few
+// days, then 'waiting' again: it went somewhere else. `used` keeps one transaction from checking
+// off two moves, and is shared between statements.
+export function spotMoves(transfers, txns, used = new Set()) {
+  const free = t => !used.has(t.plaid_transaction_id) && isTransfer(t);
+  const inBucket = (t, b) => transferTypes(b).includes(t.app_account_type);
   return transfers.map(move => {
-    const hits = txns.filter(t => !used.has(t.plaid_transaction_id) && isTransfer(t) && near(t.amount, move.amount, 0.5)
-      && (Number(t.amount) > 0 ? transferTypes(move.from) : transferTypes(move.to)).includes(t.app_account_type));
-    const hit = hits.find(t => !t.pending) || hits[0];
-    if (!hit) return { ...move, status: 'waiting' };
-    used.add(hit.plaid_transaction_id);
-    // The same transfer shows up on both sides; retire the other half too.
-    const twin = hits.find(t => t !== hit && Math.sign(t.amount) !== Math.sign(hit.amount));
-    if (twin) used.add(twin.plaid_transaction_id);
-    return { ...move, status: hit.pending ? 'pending' : 'done', date: hit.date };
+    const same = txns.filter(t => free(t) && near(t.amount, move.amount, 0.5));
+    const left = same.filter(t => Number(t.amount) > 0), came = same.filter(t => Number(t.amount) < 0);
+    // The other half of a transfer: same amount, opposite direction, a different account, days apart at most.
+    const halves = (t, list) => list.filter(o => o.app_account_type !== t.app_account_type && daysApart(o.date, t.date) <= 4);
+    const arrivals = came.filter(t => inBucket(t, move.to)).map(t => {
+      const outs = halves(t, left);
+      return { t, twin: outs.find(o => inBucket(o, move.from)), strayed: outs.length > 0 && !outs.some(o => inBucket(o, move.from)) };
+    }).filter(x => !x.strayed);
+    const best = arrivals.find(x => !x.t.pending && x.twin) || arrivals.find(x => !x.t.pending) || arrivals[0];
+    if (best) {
+      used.add(best.t.plaid_transaction_id); if (best.twin) used.add(best.twin.plaid_transaction_id);
+      return { ...move, status: best.t.pending ? 'pending' : 'done', date: best.t.date };
+    }
+    const newest = txns.reduce((m, t) => t.date > m ? t.date : m, '');
+    const out = left.find(t => inBucket(t, move.from) && !halves(t, came).length && (t.pending || daysApart(t.date, newest) <= 4));
+    if (!out) return { ...move, status: 'waiting' };
+    used.add(out.plaid_transaction_id);
+    return { ...move, status: 'pending', date: out.date };
+  });
+}
+
+// The same, for a run of statements at once (oldest first). Each statement first claims transfers made
+// before the next one closed. Then anything still open can claim a later transfer, so a late move
+// checks off the statement it was for, and only that one.
+export function spotAcross(statements, txns, within = 90) {
+  const used = new Set();
+  const own = statements.map((s, i) => spotMoves(s.transfers, txns.filter(t => t.date >= s.end && (!statements[i + 1] || t.date < statements[i + 1].end)), used));
+  return statements.map((s, i) => {
+    const later = txns.filter(t => t.date >= s.end && t.date <= day(s.end, within));
+    return own[i].map(m => m.status === 'waiting' ? spotMoves([m], later, used)[0] : m);
   });
 }
 
@@ -63,10 +89,13 @@ export function spotPayment({ cardId, payingBucket, amount, charges, after, txns
 
 // A bill went through when its own account or a card shows the amount near the due date,
 // or when a similar amount carries the bill's name.
-const words = s => (s || '').toLowerCase().match(/[a-z]{4,}/g) || [];
+// Words too common to identify a bill are ignored. Who gets paid ("Patientco from Save") helps too.
+const COMMON = new Set('from save live give mara auto autopay automatic draft drafts pull pulls payment plan policy insurance parents parent monthly card account checking savings bank transfer bill zelle venmo sends amex discover truist'.split(' '));
+const words = s => ((s || '').toLowerCase().match(/[a-z]{4,}/g) || []).filter(w => !COMMON.has(w));
 export function spotBill(line, txns) {
-  const amount = Number(line.amount), from = day(line.next_due, -10), to = day(line.next_due, 14);
-  const names = words(line.name);
+  const amount = Number(line.amount), from = day(line.next_due, -10);
+  const to = day(line.next_due, sentByHand(line) ? 60 : 14);   // something you send yourself can go out late and still count
+  const names = words(`${line.name} ${line.paid_how || ''}`);
   return txns.find(t => !t.pending && Number(t.amount) > 0 && t.date >= from && t.date <= to && !/CREDIT_CARD_PAYMENT/.test(detailed(t)) && (
     (near(t.amount, amount, 0.5) && transferTypes(line.bucket).includes(t.app_account_type))
     || (near(t.amount, amount, amount * 0.25) && names.some(w => `${t.merchant_name || ''} ${t.name || ''}`.toLowerCase().includes(w))))) || null;
@@ -77,7 +106,7 @@ export async function reconcile(supabase, userId, { buildPayoff, today }) {
   const [lines, cards, txns, payoffs] = await Promise.all([
     supabase.from('flow_lines').select('*').then(must),
     supabase.from('credit_cards').select('card_id').then(must),
-    supabase.from('transactions').select('plaid_transaction_id, date, amount, name, merchant_name, app_account_type, personal_finance_category, pending').gte('date', day(today, -60)).order('date', { ascending: true }).limit(1000).then(must),
+    supabase.from('transactions').select('plaid_transaction_id, date, amount, name, merchant_name, app_account_type, personal_finance_category, pending').gte('date', day(today, -75)).order('date', { ascending: false }).limit(1000).then(must).then(l => l.reverse()),   // newest first, so a long list never drops this week
     supabase.from('payoffs').select('id, paid_at, transfers').not('paid_at', 'is', null).order('paid_at', { ascending: false }).limit(60).then(must),
   ]);
 
@@ -85,10 +114,14 @@ export async function reconcile(supabase, userId, { buildPayoff, today }) {
   const bills = [], used = new Set();
   const due = lines.filter(l => l.active !== false && l.next_due && l.next_due <= day(today, 10) && !l.bucket.startsWith('income_'));
   for (const l of due) {
-    const hit = spotBill(l, txns.filter(t => !used.has(t.plaid_transaction_id)));
+    // An automatic bill that was missed once can still be caught by its next payment.
+    let hit = null, paidFor = null;
+    for (let at = l.next_due; at && at <= day(today, 10); at = sentByHand(l) ? null : advance(at, l.cadence)) {
+      const found = spotBill({ ...l, next_due: at }, txns.filter(t => !used.has(t.plaid_transaction_id)));
+      if (found) { hit = found; paidFor = at; used.add(found.plaid_transaction_id); }
+    }
     if (!hit) continue;
-    used.add(hit.plaid_transaction_id);
-    const next = advance(l.next_due, l.cadence);
+    const next = advance(paidFor, l.cadence);
     must(await supabase.from('flow_lines').update(next ? { next_due: next } : { next_due: null, active: false }).eq('id', l.id));
     bills.push({ name: l.name, date: hit.date, next_due: next });
   }
