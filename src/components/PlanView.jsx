@@ -3,6 +3,10 @@ import { sankey, sankeyLinkHorizontal, sankeyJustify } from 'd3-sankey';
 import { buildFlow, monthly, bucketName, CADENCES, BUCKETS, todayNY } from '../flow';
 import { fmt, fmtDateYear, type, Header, Field, Dot, Disclosure, Problem, Skeleton } from '../ui';
 
+// A what-if lives only on this device. It never touches the saved plan.
+const WHAT_IF = 'flip.whatif';
+const readWhatIf = () => { try { return JSON.parse(localStorage.getItem(WHAT_IF)) || {}; } catch { return {}; } };
+
 // ─── Plan: where each month's paychecks go, drawn from flow_lines ────────────
 // One bar, one row per bucket. Open a row to see and edit its lines.
 // The Live lines here are also the Live plan on the Spending screen.
@@ -11,8 +15,11 @@ const ORDER = { income: 0, danger: 1, give: 2, save: 3, live: 4, person: 5 };
 const hue = n => n.id.split(':')[0] === 'person2' ? 'person2' : n.group;   // Mara's money keeps her color
 const cadenceName = c => CADENCES.find(([k]) => k === c)?.[1] || c;
 
-export default function PlanView({ theme, s, api, session, config, supabase, personNames: names, showToast, go }) {
-  const [lines, setLines] = useState(null);
+export default function PlanView({ theme, s, api, session, config, supabase, personNames: names, showToast, go, route }) {
+  const [savedLines, setLines] = useState(null);
+  const trying = route.query.whatif === '1';
+  const [wi, setWi] = useState(readWhatIf);          // { raise1, raise2, keep, give, save, changes: { id: row }, added: [rows] }
+  const change = patch => setWi(w => { const next = typeof patch === 'function' ? patch(w) : { ...w, ...patch }; try { localStorage.setItem(WHAT_IF, JSON.stringify(next)); } catch {} return next; });
   const [error, setError] = useState(false);
   const [edit, setEdit] = useState(null);
   const [open, setOpen] = useState('');            // the bucket (or extra) that is unfolded
@@ -26,10 +33,25 @@ export default function PlanView({ theme, s, api, session, config, supabase, per
   };
   useEffect(() => { load(); }, []);
 
-  const flow = useMemo(() => lines ? buildFlow(lines, config, names) : null, [lines, config, names.person1, names.person2]);
+  const nowPct = { give: Math.round(Number(config?.split_give ?? 0.2) * 1000) / 10, save: Math.round(Number(config?.split_save ?? 0.15) * 1000) / 10 };
+  const pick = (v, fallback) => v === undefined || v === '' ? fallback : Number(v) || 0;
+  const tryPct = { give: pick(wi.give, nowPct.give), save: pick(wi.save, nowPct.save) }, keep = pick(wi.keep, 70);
+  const lines = useMemo(() => !savedLines || !trying ? savedLines : [
+    ...savedLines.map(l => wi.changes?.[l.id] || l), ...(wi.added || []),
+    ...[1, 2].filter(n => Number(wi[`raise${n}`])).map(n => ({ id: `raise${n}`, bucket: `income_person${n}`, name: 'Raise, after taxes', amount: Math.round(Number(wi[`raise${n}`]) * keep / 26) / 100, cadence: 'biweekly', active: true, sort: 99 })),
+  ], [savedLines, trying, wi, keep]);
+  const plan = trying ? { ...config, split_give: tryPct.give / 100, split_save: tryPct.save / 100 } : config;
+  const flow = useMemo(() => lines ? buildFlow(lines, plan, names) : null, [lines, plan?.split_give, plan?.split_save, names.person1, names.person2]);
+  const today = useMemo(() => savedLines && trying ? buildFlow(savedLines, config, names).totals : null, [savedLines, trying, config, names.person1, names.person2]);
   const colorOf = g => ({ income: theme.textMuted, danger: theme.danger, give: theme.give, save: theme.save, live: theme.live, person: theme.mat, person1: theme.mat, person2: theme.mara, accent: theme.accent, success: theme.success })[g] || theme.accent;
 
   const save = async (row) => {
+    if (trying) {
+      const r = { ...row, amount: Number(row.amount) || 0 };
+      change(w => row.id && !String(row.id).startsWith('new') ? { ...w, changes: { ...w.changes, [row.id]: r } }
+        : { ...w, added: [...(w.added || []).filter(x => x.id !== row.id), { ...r, id: row.id || `new${Date.now()}` }] });
+      return setEdit(null);
+    }
     setSaving(true);
     const r = { ...row, user_id: session.user.id, updated_at: new Date().toISOString(), amount: Number(row.amount) || 0 };
     ['next_due', 'start_date', 'end_date'].forEach(k => { if (!r[k]) r[k] = null; });
@@ -40,6 +62,7 @@ export default function PlanView({ theme, s, api, session, config, supabase, per
     setEdit(null); await load(); showToast(`${row.name} saved`);
   };
   const remove = async (row) => {
+    if (trying) { change(w => String(row.id).startsWith('new') ? { ...w, added: w.added.filter(x => x.id !== row.id) } : { ...w, changes: { ...w.changes, [row.id]: { ...row, active: false } } }); return setEdit(null); }
     if (!window.confirm(`Remove ${row.name}?`)) return;
     const { error: e } = await supabase.from('flow_lines').delete().eq('id', row.id);
     if (e) return showToast(`Couldn't remove it. ${e.message}`);
@@ -52,7 +75,8 @@ export default function PlanView({ theme, s, api, session, config, supabase, per
     const rows = lines.filter(l => l.bucket === b);
     const editor = (row, onDelete) => <Editor key={row.id || 'new'} row={edit} setRow={setEdit} saving={saving} onSave={() => save(edit)} onCancel={() => setEdit(null)} onDelete={onDelete} theme={theme} s={s} names={names} />;
     return <>
-      {rows.map(l => edit?.id === l.id ? editor(l, () => remove(l)) : <LineRow key={l.id} l={l} theme={theme} s={s} onEdit={() => setEdit({ ...l })} />)}
+      {rows.map(l => edit?.id === l.id ? editor(l, () => remove(l)) : <LineRow key={l.id} l={l} theme={theme} s={s} onEdit={String(l.id).startsWith('raise') ? null : () => setEdit({ ...l })}
+        onDrop={trying && !String(l.id).startsWith('raise') ? () => change(w => { const c = { ...w.changes }; if (c[l.id]) delete c[l.id]; else c[l.id] = { ...l, active: false }; return { ...w, changes: c }; }) : null} changed={!!wi.changes?.[l.id]} />)}
       {edit && !edit.id && edit.bucket === b ? editor(edit) : <div><button style={s.linkBtn} onClick={() => setEdit(newLine(b, rows.length))}>{b.startsWith('income') ? `Add to ${bucketName(b, names)}` : 'Add a line'}</button></div>}
     </>;
   };
@@ -61,7 +85,7 @@ export default function PlanView({ theme, s, api, session, config, supabase, per
   const pct = v => Math.round(Number(v) * 1000) / 10;
   const each = t ? Math.max(0, t.personal / 2) : 0;
   const parts = t ? [
-    ['give', 'Give', t.give, `${pct(config?.split_give ?? 0.2)}%`], ['save', 'Save', t.save, `${pct(config?.split_save ?? 0.15)}%`],
+    ['give', 'Give', t.give, `${pct(plan?.split_give ?? 0.2)}%`], ['save', 'Save', t.save, `${pct(plan?.split_save ?? 0.15)}%`],
     ['live', 'Live', t.live], ['person1', names.person1, each], ['person2', names.person2, each],
   ] : [];
   const planned = b => lines.filter(l => l.bucket === b && flow.active(l)).reduce((sum, l) => sum + monthly(l.amount, l.cadence), 0);
@@ -72,10 +96,11 @@ export default function PlanView({ theme, s, api, session, config, supabase, per
       <Header title="Plan" theme={theme} s={s} go={go} />
       {error && <Problem s={s} onRetry={load}>Couldn't load your plan.</Problem>}
       {!lines && !error && <Skeleton theme={theme} heights={[110, 330]} />}
+      {t && trying && today && <WhatIf {...{ theme, s, names, wi, change, nowPct, keep, today, t }} onClear={() => { change(() => ({})); setEdit(null); }} onLeave={() => { setEdit(null); go('/plan', {}, { replace: true }); }} />}
       {t && <div className="cols">
         <div>
           <section style={{ marginBottom: '1.25rem' }}>
-            <div style={{ color: theme.textMuted }}>Coming in each month</div>
+            <div style={{ color: theme.textMuted }}>{trying ? 'What if: coming in each month' : 'Coming in each month'}</div>
             <div style={{ fontSize: type.hero, fontWeight: 700, lineHeight: 1.15, fontVariantNumeric: 'tabular-nums' }}>{whole(t.income)}</div>
             {t.income > 0 && <div role="img" aria-label={parts.map(p => `${p[1]} ${whole(p[2])}`).join(', ')} style={{ display: 'flex', gap: 3, height: 20, marginTop: '0.75rem' }}>
               {parts.filter(p => p[2] > 0).map(([b, , v]) => <div key={b} style={{ flex: `${v} 1 0`, minWidth: 4, borderRadius: 5, background: colorOf(b) }} />)}
@@ -101,15 +126,47 @@ export default function PlanView({ theme, s, api, session, config, supabase, per
           <div className="divided" style={{ ...s.card, padding: '0 1rem' }}>
             <Disclosure theme={theme} s={s} open={open === 'pay'} onToggle={() => toggle('pay')}><span style={s.grow}>Paychecks</span></Disclosure>
             {open === 'pay' && <>{lineList('income_person1')}{lineList('income_person2')}</>}
-            <Disclosure theme={theme} s={s} open={open === 'ask'} onToggle={() => toggle('ask')}><span style={s.grow}>Describe a change</span></Disclosure>
-            {open === 'ask' && <Ask theme={theme} s={s} api={api} onChanged={load} />}
+            {!trying && <Disclosure theme={theme} s={s} open={open === 'ask'} onToggle={() => toggle('ask')}><span style={s.grow}>Describe a change</span></Disclosure>}
+            {!trying && open === 'ask' && <Ask theme={theme} s={s} api={api} onChanged={load} />}
             <Disclosure theme={theme} s={s} open={open === 'map'} onToggle={() => toggle('map')}><span style={s.grow}>Full flow diagram</span></Disclosure>
             {open === 'map' && (flow.links.length ? <div style={{ margin: '0 -0.75rem', padding: '0.5rem 0' }}><Sankey flow={flow} theme={theme} colorOf={colorOf} /></div> : <p style={s.hint}>Add a paycheck to draw it.</p>)}
           </div>
-          <button onClick={() => go('/settings')} style={s.linkBtn}>Change the Give and Save percentages</button>
+          {!trying && <button onClick={() => { setEdit(null); go('/plan', { whatif: 1 }); }} style={{ ...s.secondaryBtn, width: '100%', marginBottom: '0.5rem' }}>Try a what-if</button>}
+          {!trying && <button onClick={() => go('/settings')} style={s.linkBtn}>Change the Give and Save percentages</button>}
         </div>
       </div>}
     </>
+  );
+}
+
+// The dials for a what-if, and what they do to each month.
+function WhatIf({ theme, s, names, wi, change, nowPct, keep, today, t, onClear, onLeave }) {
+  const num = (label, key, fallback, extra) => <Field label={label} theme={theme}><input style={s.input} type="number" inputMode="decimal" min="0" value={wi[key] ?? fallback} onChange={e => change({ [key]: e.target.value })} {...extra} /></Field>;
+  const rows = [['Coming in', 'income'], ['Give', 'give'], ['Save', 'save'], ['Live', 'live'], [`${names.person1} and ${names.person2}`, 'personal'], ['Save after its bills', 'spare']];
+  const at = (x, k) => k === 'spare' ? x.save - x.saveOut : x[k];
+  const cell = { ...s.num, textAlign: 'right', padding: '0.45rem 0 0.45rem 0.5rem' };
+  return (
+    <section aria-label="What if" style={{ marginBottom: '1.5rem' }}>
+      <div className="cols">
+        <div style={s.card}>
+          <h2 style={s.title}>What if</h2>
+          <div className="pair">{num(`${names.person1}'s raise, per year`, 'raise1', '', { placeholder: '0', step: '500' })}{num(`${names.person2}'s raise, per year`, 'raise2', '', { placeholder: '0', step: '500' })}</div>
+          {(Number(wi.raise1) > 0 || Number(wi.raise2) > 0) && num('Kept after taxes (%), a guess', 'keep', keep, { max: 100 })}
+          <div className="pair">{num('Give (%)', 'give', nowPct.give, { max: 100, step: '0.5' })}{num('Save (%)', 'save', nowPct.save, { max: 100, step: '0.5' })}</div>
+          <p style={{ ...s.hint, margin: '0 0 0.75rem' }}>To drop or change a bill, open its bucket below. Your real plan stays as it is.</p>
+          <div style={{ display: 'flex', gap: 8 }}><button style={s.secondaryBtn} onClick={onLeave}>Back to my plan</button><button style={{ ...s.linkBtn, margin: 0 }} onClick={onClear}>Start over</button></div>
+        </div>
+        <div style={s.card}>
+          <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+            <thead><tr style={{ color: theme.textMuted, fontSize: type.sm }}><th style={{ textAlign: 'left', fontWeight: 400 }}>Each month</th><th style={{ ...cell, fontWeight: 400 }}>Today</th><th style={{ ...cell, fontWeight: 400 }}>What if</th><th style={{ ...cell, fontWeight: 400 }}>Change</th></tr></thead>
+            <tbody>{rows.map(([label, k]) => {
+              const a = at(today, k), b = at(t, k), d = Math.round(b - a);
+              return <tr key={k} style={{ borderTop: `1px solid ${theme.border}` }}><td>{label}</td><td style={{ ...cell, color: theme.textMuted }}>{whole(a)}</td><td style={{ ...cell, fontWeight: 600, color: b < -0.5 ? theme.danger : theme.text }}>{whole(b)}</td><td style={{ ...cell, color: d > 0 ? theme.success : d < 0 ? theme.warning : theme.textMuted }}>{d > 0 ? '+' : ''}{d ? whole(d) : '–'}</td></tr>;
+            })}</tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -133,11 +190,11 @@ function Ask({ theme, s, api, onChanged }) {
   );
 }
 
-function LineRow({ l, theme, s, onEdit }) {
+function LineRow({ l, theme, s, onEdit, onDrop, changed }) {
   const off = l.active === false || (l.end_date && l.end_date < todayNY());
   const when = [cadenceName(l.cadence), l.next_due && `next ${fmtDateYear(l.next_due)}`, l.end_date && `${off ? 'ended' : 'ends'} ${fmtDateYear(l.end_date)}`].filter(Boolean).join(', ');
-  return (
-    <button onClick={onEdit} aria-label={`Edit ${l.name}`} style={{ ...s.row, ...s.rowBtn, color: off ? theme.textMuted : theme.text }}>
+  const row = (
+    <button onClick={onEdit} disabled={!onEdit} aria-label={`Edit ${l.name}`} style={{ ...s.row, ...s.rowBtn, color: off ? theme.textMuted : theme.text, ...(onEdit ? {} : { cursor: 'default' }) }}>
       <div style={s.grow}>
         <div>{l.name}{l.active === false ? ' (off)' : ''}</div>
         <div style={s.hint}>{when}</div>
@@ -147,9 +204,10 @@ function LineRow({ l, theme, s, onEdit }) {
         <div style={{ fontWeight: 600 }}>{fmt(l.amount)}</div>
         {l.cadence !== 'monthly' && l.cadence !== 'once' && <div style={s.hint}>{fmt(monthly(l.amount, l.cadence))}/mo</div>}
       </div>
-      <span style={{ color: theme.accent, fontSize: type.sm, fontWeight: 600 }}>Edit</span>
+      {onEdit && <span style={{ color: theme.accent, fontSize: type.sm, fontWeight: 600 }}>Edit</span>}
     </button>
   );
+  return onDrop ? <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}><div style={{ flex: 1, minWidth: 0 }}>{row}</div><button onClick={onDrop} aria-label={`${changed ? 'Undo' : 'Drop'} ${l.name}`} style={{ ...s.linkBtn, margin: 0 }}>{changed ? 'Undo' : 'Drop'}</button></div> : row;
 }
 
 function Editor({ row, setRow, saving, onSave, onCancel, onDelete, theme, s, names }) {

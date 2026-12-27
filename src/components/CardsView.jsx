@@ -85,7 +85,7 @@ function Tile({ card, sm, on, theme, onPick }) {
 }
 
 // ─── The picked card ─────────────────────────────────────────────────────────
-function CardPanel({ theme, s, api, card, summaries, loaded, reloadCard, bucketLabel, bucketColor, showToast, route, go }) {
+function CardPanel({ theme, s, api, card, summaries, loaded, syncing, reloadCard, bucketLabel, bucketColor, showToast, route, go }) {
   const { query } = route, id = card.card_id, home = `/card/${encodeURIComponent(id)}`;
   const range = isDate(query.start) && isDate(query.end) ? { start: query.start, end: query.end } : null;   // null = the statement due now
   const [past, setPast] = useState(null);
@@ -97,20 +97,28 @@ function CardPanel({ theme, s, api, card, summaries, loaded, reloadCard, bucketL
   const [picker, setPicker] = useState(null);       // one charge being moved
   const [open, setOpen] = useState('');
 
+  // Past statements arrive together, ahead of time, so tapping a bar shows it at once.
+  const ready = useRef({});
+  const loadAhead = async () => {
+    const mine = ready.current = {};   // an older answer fills an object nobody reads any more
+    try { (await api(`payoff/${id}/past`)).statements.forEach(st => { mine[`${st.period.start} ${st.period.end}`] = st; }); } catch (e) { console.error(e); }
+  };
   const latest = useRef(0);
-  const loadPast = async () => {
-    const n = ++latest.current;
-    setPast(null); setPastError(false);
-    if (!range) return;
+  const loadPast = async (fresh) => {
+    const n = ++latest.current, held = range && !fresh ? ready.current[`${range.start} ${range.end}`] : null;
+    setPast(p => held || (fresh ? p : null)); setPastError(false); if (!fresh) setOpen('');
+    if (!range || held) return;
     try { const j = await api(`payoff/${id}?start=${range.start}&end=${range.end}`); if (n === latest.current) setPast(j); }
     catch (e) { console.error(e); if (n === latest.current) setPastError(true); }
   };
   useEffect(() => { loadPast(); }, [range?.start, range?.end]);
+  // New bank data can check off old moves, so what was loaded ahead is loaded again.
+  useEffect(() => { if (syncing) return; loadAhead().then(() => { if (range) loadPast(true); }); }, [syncing]);
   const loadHistory = async () => { try { const list = (await api(`payoff/${id}/statements`)).statements; const from = list.findIndex(h => h.amount > 0); setHistory(from < 0 ? [] : list.slice(from)); } catch (e) { console.error(e); setHistory([]); } };
   useEffect(() => { loadHistory(); }, []);
 
   const data = range ? past : summaries[id];
-  const reload = () => range ? loadPast() : reloadCard(card);
+  const reload = async () => { ready.current = {}; await (range ? loadPast(true) : reloadCard(card)); loadAhead(); };
   // One save at a time, and it says so when it fails.
   const act = async (name, fn) => {
     if (busy) return;
@@ -147,8 +155,8 @@ function CardPanel({ theme, s, api, card, summaries, loaded, reloadCard, bucketL
 
           {showMoves && <div style={{ ...s.card, padding: '0.25rem 1rem' }}>
             <div className="divided">
-              {moves.map((t, i) => <Step key={i} s={s} theme={theme} status={t.status} amount={t.amount} title={`${owner(t.from)} to ${owner(t.to)}`}
-                note={t.status === 'done' ? `Arrived ${fmtDate(t.date)}` : t.status === 'pending' ? 'On its way' : t.kind === 'reimbursement' ? `Pays ${bucketLabel(t.to)} back` : t.kind === 'front' ? `Covering for ${bucketLabel(t.fronted_for)}` : range || paid ? 'Not seen at the bank' : routing?.slow_sources?.includes(t.from) ? 'Takes days to clear' : ''} />)}
+              {moves.map((t, i) => <Step key={i} s={s} theme={theme} status={t.status} amount={t.amount} open={open === `move${i}`} onToggle={() => toggle(`move${i}`)} covers={covered(t, data)} title={`${owner(t.from)} to ${owner(t.to)}`}
+                note={t.status === 'done' ? `Arrived ${fmtDate(t.date)}${t.moved ? ` as ${fmt(t.moved)}` : ''}` : t.status === 'pending' ? 'On its way' : t.kind === 'reimbursement' ? `Pays ${bucketLabel(t.to)} back` : t.kind === 'front' ? `Covering for ${bucketLabel(t.fronted_for)}` : range || paid ? 'Not seen at the bank' : routing?.slow_sources?.includes(t.from) ? 'Takes days to clear' : ''} />)}
               <Step s={s} theme={theme} status={paid ? 'done' : payment?.status || 'waiting'} amount={paid?.statement_amount ?? st.amount} title={`Pay ${card.label}`} note={paid ? `Paid ${fmtDate(String(paid.paid_at).slice(0, 10))}` : payment ? 'On its way' : `From ${payer}`} />
             </div>
             {split && <p style={s.hint}>Includes {fmt(split.total)} reimbursed through your paycheck.</p>}
@@ -238,10 +246,11 @@ function Gauge({ theme, s, data, payer, bucketColor, bucketLabel }) {
 }
 
 // An empty ring, a half ring while the bank processes it, a filled check when it lands.
-function Step({ s, theme, status, title, note, amount }) {
+// Tap a move to see the charges it covers.
+function Step({ s, theme, status, title, note, amount, covers, open, onToggle }) {
   const done = status === 'done';
-  return (
-    <div style={{ ...s.row, minHeight: 60 }}>
+  const line = (
+    <>
       <svg role="img" aria-label={done ? 'Done' : status === 'pending' ? 'On its way' : 'Not yet'} width="24" height="24" viewBox="0 0 24 24" fill="none" style={{ flex: '0 0 auto' }}>
         <circle cx="12" cy="12" r="10" stroke={done || status === 'pending' ? theme.success : theme.textMuted} strokeWidth="2" fill={done ? theme.success : 'none'} />
         {status === 'pending' && <path d="M12 6a6 6 0 0 1 0 12z" fill={theme.success} />}
@@ -249,8 +258,31 @@ function Step({ s, theme, status, title, note, amount }) {
       </svg>
       <div style={{ ...s.grow, color: done ? theme.textMuted : theme.text }}><div>{title}</div>{note && <div style={s.hint}>{note}</div>}</div>
       <span style={{ ...s.num, fontSize: type.lg, fontWeight: 700, color: done ? theme.textMuted : theme.text }}>{fmt(amount)}</span>
+      {covers && <Icon name={open ? 'down' : 'right'} size={18} color={theme.textMuted} />}
+    </>
+  );
+  if (!covers) return <div style={{ ...s.row, minHeight: 60 }}>{line}</div>;
+  return (
+    <div>
+      <button onClick={onToggle} aria-expanded={open} style={{ ...s.row, ...s.rowBtn, minHeight: 60 }}>{line}</button>
+      {open && <ul style={{ listStyle: 'none', margin: 0, padding: '0 0 0.75rem 36px' }}>
+        {covers.map(c => <li key={c.id} style={{ display: 'flex', gap: 12, padding: '0.35rem 0' }}>
+          <div style={s.grow}><div style={s.clip}>{c.name}</div><div style={s.hint}>{fmtDate(c.date)}{c.share ? `, ${c.share}% of ${fmt(c.full)} reimbursed in your paycheck` : ''}</div></div><Amount n={c.amount} theme={theme} s={s} />
+        </li>)}
+      </ul>}
     </div>
   );
+}
+
+// The charges behind one move: its bucket's own, plus that bucket's share of anything work paid back.
+function covered(move, data) {
+  const bucket = move.fronted_for || move.from, split = data.reimbursed_split;
+  const share = split && { give: split.give_pct, save: split.save_pct, live: 1 - split.give_pct - split.save_pct }[bucket];
+  return data.transactions.flatMap(t => {
+    const base = { id: t.plaid_transaction_id, name: t.merchant_name || t.name, date: t.date };
+    if (t.bucket === bucket) return [{ ...base, amount: Number(t.amount) }];
+    return share && t.bucket === 'reimbursed' ? [{ ...base, amount: Math.round(Number(t.amount) * share * 100) / 100, full: Number(t.amount), share: Math.round(share * 100) }] : [];
+  });
 }
 
 // Every statement at once: taller is more. Tap one to open it.

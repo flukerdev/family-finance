@@ -17,25 +17,30 @@ const daysApart = (a, b) => Math.abs(new Date(a) - new Date(b)) / 86400000;
 // Done means the money arrived in the right account. Money that only left is 'pending' for a few
 // days, then 'waiting' again: it went somewhere else. `used` keeps one transaction from checking
 // off two moves, and is shared between statements.
-export function spotMoves(transfers, txns, used = new Set()) {
+// `close` also accepts a slightly different amount (a typo: 343.19 for 343.91), but only when both
+// halves are in the right accounts. The real amount comes back as `moved`.
+export function spotMoves(transfers, txns, used = new Set(), close = false) {
   const free = t => !used.has(t.plaid_transaction_id) && isTransfer(t);
   const inBucket = (t, b) => transferTypes(b).includes(t.app_account_type);
+  const newest = txns.reduce((m, t) => t.date > m ? t.date : m, '');
+  // The other half of a transfer: same amount, opposite direction, a different account, days apart at most.
+  const halves = (t, list) => list.filter(o => o.app_account_type !== t.app_account_type && near(o.amount, Math.abs(t.amount), 0.01) && daysApart(o.date, t.date) <= 4);
   return transfers.map(move => {
-    const same = txns.filter(t => free(t) && near(t.amount, move.amount, 0.5));
+    const slack = close ? Math.max(1, move.amount * 0.01) : 0.5;
+    const same = txns.filter(t => free(t) && near(t.amount, move.amount, slack))
+      .sort((a, b) => close ? Math.abs(Math.abs(a.amount) - move.amount) - Math.abs(Math.abs(b.amount) - move.amount) : 0);
     const left = same.filter(t => Number(t.amount) > 0), came = same.filter(t => Number(t.amount) < 0);
-    // The other half of a transfer: same amount, opposite direction, a different account, days apart at most.
-    const halves = (t, list) => list.filter(o => o.app_account_type !== t.app_account_type && daysApart(o.date, t.date) <= 4);
     const arrivals = came.filter(t => inBucket(t, move.to)).map(t => {
       const outs = halves(t, left);
       return { t, twin: outs.find(o => inBucket(o, move.from)), strayed: outs.length > 0 && !outs.some(o => inBucket(o, move.from)) };
-    }).filter(x => !x.strayed);
+    }).filter(x => close ? x.twin : !x.strayed);
     const best = arrivals.find(x => !x.t.pending && x.twin) || arrivals.find(x => !x.t.pending) || arrivals[0];
     if (best) {
       used.add(best.t.plaid_transaction_id); if (best.twin) used.add(best.twin.plaid_transaction_id);
-      return { ...move, status: best.t.pending ? 'pending' : 'done', date: best.t.date };
+      const moved = Math.abs(Number(best.t.amount));
+      return { ...move, status: best.t.pending ? 'pending' : 'done', date: best.t.date, ...(Math.abs(moved - move.amount) >= 0.01 ? { moved } : {}) };
     }
-    const newest = txns.reduce((m, t) => t.date > m ? t.date : m, '');
-    const out = left.find(t => inBucket(t, move.from) && !halves(t, came).length && (t.pending || daysApart(t.date, newest) <= 4));
+    const out = !close && left.find(t => inBucket(t, move.from) && !halves(t, came).length && (t.pending || daysApart(t.date, newest) <= 4));
     if (!out) return { ...move, status: 'waiting' };
     used.add(out.plaid_transaction_id);
     return { ...move, status: 'pending', date: out.date };
@@ -44,14 +49,15 @@ export function spotMoves(transfers, txns, used = new Set()) {
 
 // The same, for a run of statements at once (oldest first). Each statement first claims transfers made
 // before the next one closed. Then anything still open can claim a later transfer, so a late move
-// checks off the statement it was for, and only that one.
+// checks off the statement it was for, and only that one. Near-miss amounts go last.
 export function spotAcross(statements, txns, within = 90) {
   const used = new Set();
-  const own = statements.map((s, i) => spotMoves(s.transfers, txns.filter(t => t.date >= s.end && (!statements[i + 1] || t.date < statements[i + 1].end)), used));
-  return statements.map((s, i) => {
-    const later = txns.filter(t => t.date >= s.end && t.date <= day(s.end, within));
-    return own[i].map(m => m.status === 'waiting' ? spotMoves([m], later, used)[0] : m);
-  });
+  const own = i => txns.filter(t => t.date >= statements[i].end && (!statements[i + 1] || t.date < statements[i + 1].end));
+  const later = i => txns.filter(t => t.date >= statements[i].end && t.date <= day(statements[i].end, within));
+  let moves = statements.map((s, i) => spotMoves(s.transfers, own(i), used));
+  for (const [range, close] of [[later, false], [own, true], [later, true]])
+    moves = moves.map((list, i) => { const pool = range(i); return list.map(m => m.status === 'waiting' ? spotMoves([m], pool, used, close)[0] : m); });
+  return moves;
 }
 
 // A live balance can be newer than the transactions behind it. `rise` is how far the paying
@@ -93,13 +99,21 @@ export function spotPayment({ cardId, payingBucket, amount, charges, after, txns
 const COMMON = new Set('from save live give mara auto autopay automatic draft drafts pull pulls payment plan policy insurance parents parent monthly card account checking savings bank transfer bill zelle venmo sends amex discover truist'.split(' '));
 const words = s => ((s || '').toLowerCase().match(/[a-z]{4,}/g) || []).filter(w => !COMMON.has(w));
 export function spotBill(line, txns) {
-  const amount = Number(line.amount), from = day(line.next_due, -10);
-  const to = day(line.next_due, sentByHand(line) ? 60 : 14);   // something you send yourself can go out late and still count
+  const amount = Number(line.amount), byHand = sentByHand(line);
+  // Autopay often runs on a different day than the one written down, so look two weeks either side.
+  const from = day(line.next_due, line.cadence === 'biweekly' ? -5 : byHand ? -10 : -14);
+  const to = day(line.next_due, byHand ? 60 : 14);   // something you send yourself can go out late and still count
   const names = words(`${line.name} ${line.paid_how || ''}`);
-  return txns.find(t => !t.pending && Number(t.amount) > 0 && t.date >= from && t.date <= to && !/CREDIT_CARD_PAYMENT/.test(detailed(t)) && (
-    (near(t.amount, amount, 0.5) && transferTypes(line.bucket).includes(t.app_account_type))
-    || (near(t.amount, amount, amount * 0.25) && names.some(w => `${t.merchant_name || ''} ${t.name || ''}`.toLowerCase().includes(w))))) || null;
+  const own = t => transferTypes(line.bucket).includes(t.app_account_type);
+  const could = txns.filter(t => !t.pending && Number(t.amount) > 0 && t.date >= from && t.date <= to && !/CREDIT_CARD_PAYMENT/.test(detailed(t)));
+  return could.find(t => own(t) && near(t.amount, amount, 0.5))
+    || could.find(t => near(t.amount, amount, amount * 0.25) && names.some(w => `${t.merchant_name || ''} ${t.name || ''}`.toLowerCase().includes(w)))
+    // An automatic bill can be a few dollars off, under a name nobody would guess ("WEB PMTS Health Bill Pay").
+    || (!byHand && could.find(t => own(t) && !/^MOBILE |ONLINE TRANSFER/i.test(t.name || '') && near(t.amount, amount, amount * 0.02))) || null;
 }
+// The payment that settled a line last time is remembered in its note, so it can't settle the next one too.
+const settledBy = l => (l.note || '').match(/\[paid:([^\]]+)\]/)?.[1];
+const remember = (l, id) => `${(l.note || '').replace(/\s*\[paid:[^\]]+\]/, '')} [paid:${id}]`.trim();
 
 export async function reconcile(supabase, userId, { buildPayoff, today }) {
   const must = ({ data, error }) => { if (error) throw new Error(error.message); return data || []; };
@@ -117,12 +131,14 @@ export async function reconcile(supabase, userId, { buildPayoff, today }) {
     // An automatic bill that was missed once can still be caught by its next payment.
     let hit = null, paidFor = null;
     for (let at = l.next_due; at && at <= day(today, 10); at = sentByHand(l) ? null : advance(at, l.cadence)) {
-      const found = spotBill({ ...l, next_due: at }, txns.filter(t => !used.has(t.plaid_transaction_id)));
+      const found = spotBill({ ...l, next_due: at }, txns.filter(t => !used.has(t.plaid_transaction_id) && t.plaid_transaction_id !== settledBy(l)));
       if (found) { hit = found; paidFor = at; used.add(found.plaid_transaction_id); }
     }
     if (!hit) continue;
-    const next = advance(paidFor, l.cadence);
-    must(await supabase.from('flow_lines').update(next ? { next_due: next } : { next_due: null, active: false }).eq('id', l.id));
+    // When autopay runs on another day than the plan says, the bank's day is the right one.
+    const learned = !sentByHand(l) && l.cadence !== 'biweekly' && daysApart(hit.date, paidFor) > 3;
+    const next = advance(learned ? hit.date : paidFor, l.cadence);
+    must(await supabase.from('flow_lines').update({ note: remember(l, hit.plaid_transaction_id), ...(next ? { next_due: next } : { next_due: null, active: false }) }).eq('id', l.id));
     bills.push({ name: l.name, date: hit.date, next_due: next });
   }
 

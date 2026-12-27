@@ -128,14 +128,22 @@ export function allocateTransactions(txns, { rules, overrides, defaultBucket, ca
 
 // Reads every pick you have made and works out (a) how far each merchant rule agrees with
 // them and (b) which bucket each kind of charge usually lands in, per card.
-async function learn(supabase, rules) {
-  const { data: allocs } = await supabase.from('transaction_allocations').select('plaid_transaction_id, bucket');
-  const picks = (allocs || []).filter(x => !NO_RULE_BUCKETS.includes(x.bucket));
-  const ids = picks.map(x => x.plaid_transaction_id), txn = {};
-  for (let i = 0; i < ids.length; i += 200) {
-    const { data } = await supabase.from('transactions').select('plaid_transaction_id, merchant_name, name, app_account_type, personal_finance_category').in('plaid_transaction_id', ids.slice(i, i + 200));
-    (data || []).forEach(t => { txn[t.plaid_transaction_id] = { ...t, hay: `${t.merchant_name || ''} ${t.name || ''}`.toLowerCase() }; });
-  }
+async function learn(supabase) {
+  const must = ({ data, error }) => { if (error) throw new Error(error.message); return data || []; };
+  const everyPick = async () => {   // the database hands out 1,000 rows at a time
+    const all = [];
+    for (let i = 0; ; i += 1000) {
+      const page = await supabase.from('transaction_allocations').select('*').order('plaid_transaction_id').range(i, i + 999).then(must);
+      all.push(...page); if (page.length < 1000) return all;
+    }
+  };
+  const [rules, allocs] = await Promise.all([supabase.from('allocation_rules').select('*').then(must), everyPick()]);
+  const overrides = Object.fromEntries(allocs.map(o => [o.plaid_transaction_id, o]));
+  const picks = allocs.filter(x => !NO_RULE_BUCKETS.includes(x.bucket));
+  const ids = picks.map(x => x.plaid_transaction_id), txn = {}, chunks = [];
+  for (let i = 0; i < ids.length; i += 200) chunks.push(ids.slice(i, i + 200));
+  (await Promise.all(chunks.map(c => supabase.from('transactions').select('plaid_transaction_id, merchant_name, name, app_account_type, personal_finance_category').in('plaid_transaction_id', c).then(must)))).flat()
+    .forEach(t => { txn[t.plaid_transaction_id] = { ...t, hay: `${t.merchant_name || ''} ${t.name || ''}`.toLowerCase() }; });
   const votes = {};
   for (const x of picks) {
     const t = txn[x.plaid_transaction_id], detailed = t && pfc(t)?.detailed;
@@ -148,7 +156,7 @@ async function learn(supabase, rules) {
     const agree = same.filter(x => x.bucket === r.bucket).length;
     return { ...r, confidence: Math.max(1, agree), trusted: Math.max(1, agree) > same.length - agree };
   });
-  return { rules: judged, votes };
+  return { rules: judged, votes, overrides };
 }
 
 // Sum by bucket, then turn that into the transfers needed into the paying account.
@@ -173,17 +181,8 @@ export function buildTransfers(allocated, payingBucket, split = {}) {
   return { totals, transfers, total, reimbursedSplit };
 }
 
-async function loadRulesAndOverrides(supabase, txnIds) {
-  const [{ data: rules }, { data: overrides }] = await Promise.all([
-    supabase.from('allocation_rules').select('*'),
-    txnIds.length
-      ? supabase.from('transaction_allocations').select('*').in('plaid_transaction_id', txnIds)
-      : Promise.resolve({ data: [] }),
-  ]);
-  const overrideMap = {};
-  (overrides || []).forEach(o => { overrideMap[o.plaid_transaction_id] = o; });
-  return { ...(await learn(supabase, rules || [])), overrides: overrideMap };
-}
+// Several statements need the same rows. A reader fetches each thing once and hands it to all of them.
+export const reader = () => { const got = new Map(); return (key, fetch) => { if (!got.has(key)) got.set(key, Promise.resolve(fetch())); return got.get(key); }; };
 
 async function loadCard(supabase, cardId) {
   const { data } = await supabase.from('credit_cards').select('*').eq('card_id', cardId).maybeSingle();
@@ -203,7 +202,7 @@ function cardTxnQuery(supabase, cardId, start, end) {
 router.get('/payoff/rules', async (req, res) => {
   const { data, error } = await req.supabase.from('allocation_rules').select('*').order('pattern');
   if (error) return res.status(500).json({ error: error.message });
-  res.json({ rules: (await learn(req.supabase, data || [])).rules });
+  res.json({ rules: (await learn(req.supabase)).rules });
 });
 
 router.post('/payoff/rules', async (req, res) => {
@@ -339,44 +338,49 @@ const isPayment = t => Number(t.amount) < 0 && /CREDIT_CARD_PAYMENT|^TRANSFER_IN
 // saved row; afterwards the row holds the finished list of moves.
 const frontedBy = saved => Array.isArray(saved?.transfers) ? saved.transfers.find(t => t.kind === 'front')?.from || null : saved?.transfers?.front_from || null;
 
+// The saved row for a statement, matched by close date give or take 3 days.
+const savedFor = (rows, end) => rows.filter(p => p.period_end >= addDays(end, -3) && p.period_end <= addDays(end, 3)).sort((a, b) => a.period_end < b.period_end ? 1 : -1)[0] || null;
+
 const HISTORY = 6;   // statements shown on the bars
 
 // Which of this statement's moves the bank shows. Looks at the card's recent statements together,
 // so one transfer is never counted for two of them.
-async function trackMoves(supabase, card, view, { rules, votes, split }) {
+async function trackMoves(supabase, card, view, { rules, votes, overrides, split }, read) {
   const must = ({ data, error }) => { if (error) throw new Error(error.message); return data || []; };
-  const saved = await supabase.from('payoffs').select('period_start, period_end, transfers').eq('card_id', card.card_id).then(must);
-  const close = (a, b) => Math.abs(parse(a) - parse(b)) <= 5 * 86400000;
-  let w = statementWindow(card); const list = [];
-  for (let i = 0; i <= HISTORY; i++) {
-    const s = saved.find(p => p.period_end >= addDays(w.end, -3) && p.period_end <= addDays(w.end, 3));
-    if (!close(w.end, view.end)) list.push({ start: s?.period_start || w.start, end: s?.period_end || w.end, front: frontedBy(s) });
-    w = statementWindow(card, addDays(w.start, -1));
-  }
-  list.push(view);
-  list.sort((a, b) => a.end < b.end ? -1 : 1);
-
-  const from = list.reduce((m, x) => x.start < m ? x.start : m, view.start);
+  const nominal = []; let w = statementWindow(card);
+  for (let i = 0; i <= HISTORY; i++) { nominal.push(w); w = statementWindow(card, addDays(w.start, -1)); }
   const accounts = ['give', 'save', 'live', 'person1', 'person2', 'marriage_starter'].flatMap(transferTypes);
-  const [charges, moved] = await Promise.all([
-    cardTxnQuery(supabase, card.card_id, from, list[list.length - 1].end).then(must),
-    supabase.from('transactions').select('plaid_transaction_id, date, amount, name, app_account_type, personal_finance_category, pending')
-      .in('app_account_type', accounts).gte('date', list[0].end).order('date', { ascending: false }).limit(1000).then(must),
+  const from = [addDays(nominal[HISTORY].start, -5), view.start].sort()[0];
+  const [saved, charges, moved] = await Promise.all([
+    read('payoffs', () => supabase.from('payoffs').select('*').eq('card_id', card.card_id).then(must)),
+    read(`charges ${from}`, () => cardTxnQuery(supabase, card.card_id, from, todayLocal()).then(must)),
+    read(`moved ${from}`, () => supabase.from('transactions').select('plaid_transaction_id, date, amount, name, app_account_type, personal_finance_category, pending')
+      .in('app_account_type', accounts).gte('date', from).order('date', { ascending: false }).limit(1000).then(must)),
   ]);
-  const real = charges.filter(t => !t.pending && !isPayment(t)), ids = real.map(t => t.plaid_transaction_id), overrides = {};
-  for (let i = 0; i < ids.length; i += 200) must(await supabase.from('transaction_allocations').select('*').in('plaid_transaction_id', ids.slice(i, i + 200))).forEach(o => { overrides[o.plaid_transaction_id] = o; });
-  const payer = card.paid_from_bucket || 'live';
+  const list = nominal.filter(n => Math.abs(parse(n.end) - parse(view.end)) > 5 * 86400000).map(n => {
+    const s = savedFor(saved, n.end);
+    return { start: s?.period_start || n.start, end: s?.period_end || n.end, front: frontedBy(s) };
+  });
+  list.push(view); list.sort((a, b) => a.end < b.end ? -1 : 1);
+  const real = charges.filter(t => !t.pending && !isPayment(t)), payer = card.paid_from_bucket || 'live';
   const statements = list.map(x => x === view ? view : { ...x, transfers: routeTransfers(buildTransfers(
     allocateTransactions(real.filter(t => t.date >= x.start && t.date <= x.end), { rules, overrides, votes, defaultBucket: payer, cardId: card.card_id }), payer, split).transfers, x.front).plan });
-  return spotAcross(statements, moved.reverse())[statements.indexOf(view)];
+  return spotAcross(statements, [...moved].reverse())[statements.indexOf(view)];
 }
 
-async function buildPayoff(supabase, cardId, query = {}) {
-    const card = await loadCard(supabase, cardId);
+async function buildPayoff(supabase, cardId, query = {}, read = reader()) {
+    const must = ({ data, error }) => { if (error) throw new Error(error.message); return data; };
+    // Everything that depends on nothing else is asked for at once.
+    const [card, snap, savedRows, learned, cfg] = await Promise.all([
+      read('card', () => loadCard(supabase, cardId)),
+      read('snap', () => supabase.from('balance_snapshots').select('buckets, cards, created_at').order('created_at', { ascending: false }).limit(1).maybeSingle().then(must)),
+      read('payoffs', () => supabase.from('payoffs').select('*').eq('card_id', cardId).then(must)),
+      read('learn', () => learn(supabase)),
+      read('config', () => supabase.from('app_config').select('cushion, split_give, split_save').order('created_at', { ascending: false }).limit(1).maybeSingle().then(must)),
+    ]);
     if (!card) return null;
 
     const computed = statementWindow(card);
-    const { data: snap } = await supabase.from('balance_snapshots').select('buckets, cards, created_at').order('created_at', { ascending: false }).limit(1).maybeSingle();
     const snapCard = snap?.cards?.[cardId] || null, meta = snap?.cards?._meta || {};
     // The bank's own statement, once it matches the cycle we are looking at. Right after a closing
     // date the bank can lag a day, and until then the charges are added up instead.
@@ -395,23 +399,22 @@ async function buildPayoff(supabase, cardId, query = {}) {
 
     // A saved statement for this cycle (matched by close date, +/- 3 days) pins the exact window,
     // because real statement periods drift a day or two around the nominal close day.
-    const { data: priorRows } = await supabase.from('payoffs').select('*').eq('card_id', cardId)
-      .gte('period_end', addDays(end, -3)).lte('period_end', addDays(end, 3)).order('period_end', { ascending: false }).limit(1);
-    const prior = priorRows?.[0] || null;
+    const prior = savedFor(savedRows || [], end);
     if (prior && !bank && !query.start && !query.end) { start = prior.period_start; end = prior.period_end; }
 
-    const [{ data: txns, error: txnErr }, { data: cfg }] = await Promise.all([
-      cardTxnQuery(supabase, cardId, start, end),
-      supabase.from('app_config').select('cushion, split_give, split_save').order('created_at', { ascending: false }).limit(1).maybeSingle(),
+    const [txns, since] = await Promise.all([
+      cardTxnQuery(supabase, cardId, start, end).then(must),
+      // What has happened at the bank since this statement closed.
+      supabase.from('transactions').select('plaid_transaction_id, date, amount, name, merchant_name, app_account_type, personal_finance_category, pending')
+        .gte('date', end).lte('date', addDays(end, 60)).order('date', { ascending: true }).then(must),
     ]);
-    if (txnErr) throw new Error(txnErr.message);
 
     // Card payments and other credits coming INTO the card are not spending: keep them out of the
     // allocation and report them separately.
     const posted = (txns || []).filter(t => !t.pending);
     const payments = posted.filter(isPayment);
     const list = posted.filter(t => !isPayment(t));
-    const { rules, overrides, votes } = await loadRulesAndOverrides(supabase, list.map(t => t.plaid_transaction_id));
+    const { rules, overrides, votes } = learned;
     const allocated = allocateTransactions(list, { rules, overrides, votes, defaultBucket: payingBucket, cardId });
     const split = { give: cfg?.split_give != null ? Number(cfg.split_give) : undefined, save: cfg?.split_save != null ? Number(cfg.split_save) : undefined };
     const { totals, transfers: rawTransfers, total, reimbursedSplit } = buildTransfers(allocated, payingBucket, split);
@@ -428,10 +431,7 @@ async function buildPayoff(supabase, cardId, query = {}) {
     const statementSource = bankStatement != null ? 'bank' : enteredStatement != null ? 'entered' : 'window';
     const difference = num(statementAmount - total);
     const payingBalance = snap?.buckets?.[payingBucket] ?? null;
-    // What has already happened at the bank since this statement closed.
-    const { data: since } = await supabase.from('transactions').select('plaid_transaction_id, date, amount, name, merchant_name, app_account_type, personal_finance_category, pending')
-      .gte('date', end).lte('date', addDays(end, 60)).order('date', { ascending: true });
-    const spotted = await trackMoves(supabase, card, { start, end, transfers }, { rules, votes, split });
+    const spotted = await trackMoves(supabase, card, { start, end, transfers }, { rules, votes, overrides, split }, read);
     // Money owed back to Save: the saved row knows whether it has landed.
     const savedMoves = Array.isArray(prior?.transfers) ? prior.transfers : [];
     const paybacks = routed.reimbursements.map(r => { const m = savedMoves.find(t => t.kind === 'reimbursement' && t.from === r.from); return m ? { ...r, status: m.status, date: m.done_at?.slice(0, 10) } : r; });
@@ -486,6 +486,22 @@ router.get('/payoff/:card_id', async (req, res) => {
     res.json(view);
   } catch (err) {
     console.error('GET /api/payoff/:card_id', err);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Every past statement in full, in one request, so tapping a bar is instant.
+router.get('/payoff/:card_id/past', async (req, res) => {
+  try {
+    const cardId = req.params.card_id, read = reader();
+    const [card, saved] = await Promise.all([read('card', () => loadCard(req.supabase, cardId)),
+      read('payoffs', () => req.supabase.from('payoffs').select('*').eq('card_id', cardId).then(({ data, error }) => { if (error) throw new Error(error.message); return data || []; }))]);
+    if (!card) return res.status(404).json({ error: 'No such card' });
+    const windows = []; let w = statementWindow(card);
+    for (let i = 1; i < HISTORY; i++) { w = statementWindow(card, addDays(w.start, -1)); const s = savedFor(saved, w.end); windows.push({ start: s?.period_start || w.start, end: s?.period_end || w.end }); }
+    res.json({ statements: await Promise.all(windows.map(q => buildPayoff(req.supabase, cardId, q, read))) });
+  } catch (err) {
+    console.error('GET /api/payoff/:card_id/past', err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -550,7 +566,7 @@ router.get('/pnl', async (req, res) => {
     (cards || []).forEach(c => { payingBucketByCard[c.card_id] = c.paid_from_bucket || 'live'; });
 
     const all = txns || [];
-    const { rules, overrides, votes } = await loadRulesAndOverrides(req.supabase, all.map(t => t.plaid_transaction_id));
+    const { rules, overrides, votes } = await learn(req.supabase);
 
     const income = [];        // negative amounts on checking accounts (Plaid: negative = money in)
     const spending = [];      // positive amounts anywhere (cards + checking), refunds net against them

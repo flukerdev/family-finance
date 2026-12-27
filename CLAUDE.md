@@ -121,6 +121,9 @@ ALLOWED_ORIGINS=<extra-cors-origins>  # optional, comma-separated URLs
 ## UI RULES
 - Flip never asks anyone to mark something as done. It watches the bank (`server/reconcile.js`) and updates itself. The only manual override sits under "Something look wrong?".
 - A transfer is checked off only when the money arrived in the right account, and one transaction can only check off one move (`spotAcross`). Paid statements keep showing their moves, so missed ones stay visible.
+- A move a few cents or 1% off still counts when both halves are in the right accounts; the row then says what was really moved. Tapping a move lists the charges it covers (`covered` in CardsView).
+- Autopay bills learn their real day from the bank, and the payment that settled a line is remembered in `flow_lines.note` as `[paid:<id>]` so it cannot settle two.
+- The Plan's what-if (`/plan?whatif=1`) lives in this browser's storage only. It must never write to `flow_lines` or `app_config`.
 - A bill says "Send" only when a person sends it (`sentByHand` in `src/flow.js`, read from "How it gets paid": Zelle, Venmo, check, or blank). Everything else is automatic and stays quiet unless it was missed.
 - Ask only when unsure. Show a bill only when a person has to act on it.
 - Show it before you write it: a bar or a check beats a sentence.
@@ -465,6 +468,7 @@ User-defined credit cards with due dates and which bucket pays them.
 - `POST /api/payoff/allocate` — `{ plaid_transaction_id, bucket, save_rule?, card_id? }` set a transaction's bucket; `save_rule` also creates an `allocation_rules` row from its merchant name
 - `GET/POST /api/payoff/rules`, `DELETE /api/payoff/rules/:id` — merchant-substring → bucket rules (card-specific rules beat global, longer patterns beat shorter)
 - `POST /api/payoff/complete` — record that the transfers were made and the card paid (`payoffs` table, upsert on card + period_end)
+- `GET /api/payoff/:card_id/past` — every past statement in full, in one request. The app loads it ahead so tapping a bar is instant. Statements share one `reader()` so each table is read once
 - `GET /api/payoff/:card_id/statements` — the last six statements for the history bars
 - `POST /api/reconcile` — run after each sync: moves bill due dates on and settles repayments once the bank shows them. Transfers and card payments are detected live in `GET /api/payoff/:card_id` (`transfers[].status`, `payment`)
 - `GET /api/payoff/history`
