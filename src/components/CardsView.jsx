@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from 'react';
 import { cardColor, brand } from '../theme';
-import { billsNeedingYou } from '../flow';
+import { billsNeedingYou, openOwes, OWE, OWE_ACCOUNTS, todayNY } from '../flow';
 import { payHeadline } from './PlanView';
 import { fmt, fmtDate, fmtDay, relTime, dueText, dueColor, sortCards, type, Header, Field, Dot, Icon, Line, Problem, Disclosure, Sheet, Skeleton } from '../ui';
 
@@ -12,6 +12,7 @@ import { fmt, fmtDate, fmtDay, relTime, dueText, dueColor, sortCards, type, Head
 const BUCKETS = ['live', 'person1', 'person2', 'give', 'save'];
 const EVERYDAY = BUCKETS;
 const RARE = ['marriage_starter', 'venmo', 'reimbursed'];
+const ownerOf = (b, label) => b === 'person1' || b === 'person2' ? `${label(b)}'s account` : label(b);
 const isDate = v => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
 
 export default function CardsView(props) {
@@ -23,6 +24,8 @@ export default function CardsView(props) {
   const picked = cards.find(c => c.card_id === route.cardId) || cards.find(c => c.card_id === first.current) || linked[0];
   const accounts = BUCKETS.filter(b => snapshot?.buckets?.[b] != null);
   const bills = billsNeedingYou(flowLines || [], snapshot?.buckets);
+  const owes = openOwes(flowLines || []);
+  const [owing, setOwing] = useState(null);         // the owed amount being added or changed
   const stuck = items.filter(i => attention[i.item_id]);
   const stale = balancesAsOf && Date.now() - new Date(balancesAsOf) > 36 * 3600000;
   const repay = (owed?.reimbursements || []).filter(i => i.status === 'pending');
@@ -40,17 +43,20 @@ export default function CardsView(props) {
 
       {picked && <CardPanel key={picked.card_id} {...props} card={picked} />}
 
-      {(payNews.length > 0 || stuck.length > 0 || bills.length > 0 || repay.length > 0) && <>
+      {(payNews.length > 0 || stuck.length > 0 || bills.length > 0 || repay.length > 0 || owes.length > 0) && <>
         <h2 style={s.label}>Also needs you</h2>
         <div className="divided" style={{ ...s.card, padding: '0 1rem' }}>
           {stuck.map(i => <Need key={i.item_id} s={s} {...(attention[i.item_id] === 'login' ? { what: `Sign in to ${i.institution_name} again`, note: 'Its numbers have stopped updating', color: theme.danger } : { what: `Let ${i.institution_name} share statements`, note: 'Until then, Flip adds up the charges', color: theme.textMuted })} onClick={() => go('/settings')} theme={theme} />)}
           {payNews.map(n => <Need key={`${n.kind}${n.line_id}${n.date || ''}`} s={s} theme={theme} what={payHeadline(n, bucketLabel)} note="See what it changes" color={theme.textMuted} onClick={() => go('/plan')} />)}
+          {owes.map(o => <Owed key={o.id} {...props} owe={o} onOpen={() => setOwing(o)} />)}
           {repay.map(i => <Need key={`${i.payoff_id}-${i.index}`} s={s} what={`Move ${fmt(i.amount)} from ${bucketLabel(i.from)} to ${bucketLabel(i.to)}`} note={`${bucketLabel(i.to)} covered a card for it on ${fmtDate(i.paid_at?.slice(0, 10))}`} color={theme.textMuted} />)}
           {bills.map(l => l.why === 'send' ? <Need key={l.id} s={s} what={`Send ${fmt(l.amount)} for ${l.name}`} note={dueText(l.days, l.next_due) + (l.paid_how ? `, ${l.paid_how}` : '')} color={dueColor(theme, l.days)} />
             : l.why === 'short' ? <Need key={l.id} s={s} what={`${bucketLabel(l.bucket)} is ${fmt(l.short)} short for ${l.name}`} note={`${fmt(l.amount)} comes out ${fmtDay(l.next_due)}`} color={theme.danger} />
             : <Need key={l.id} s={s} what={`${l.name} hasn't gone through`} note={`${fmt(l.amount)} was due ${fmtDay(l.next_due)}`} color={theme.danger} />)}
         </div>
       </>}
+      {loaded && cards.length > 0 && <button onClick={() => setOwing({})} style={{ ...s.linkBtn, display: 'block' }}>Add money you owe</button>}
+      {owing && <OweSheet {...props} owe={owing} onClose={() => setOwing(null)} />}
 
       {accounts.length > 0 && <div className="divided" style={{ ...s.card, padding: '0 1rem', marginTop: '1rem' }}>
         <Disclosure theme={theme} s={s} open={showMoney} onToggle={() => setShowMoney(v => !v)}>
@@ -62,6 +68,60 @@ export default function CardsView(props) {
         <Icon name="refresh" size={16} className={syncing ? 'spin' : ''} />{syncing ? 'Checking your banks…' : balancesAsOf ? `Balances from ${relTime(balancesAsOf)}` : 'Check my banks'}
       </button>}
     </>
+  );
+}
+
+// Money one account owes another. It leaves the list by itself once the bank shows the transfer.
+function Owed({ theme, s, supabase, bucketLabel, loadFlow, showToast, owe, onOpen }) {
+  const [tapped, setTapped] = useState();           // shows at once, then the save catches up
+  const [busy, setBusy] = useState(false);
+  const mark = async on => {
+    if (busy) return;
+    setBusy(true); setTapped(on ? todayNY() : null);
+    const note = `${(owe.note || '').replace(/\s*\[sent:[^\]]+\]/, '')}${on ? ` [sent:${todayNY()}]` : ''}`.trim();
+    const { error } = await supabase.from('flow_lines').update({ note }).eq('id', owe.id);
+    if (error) { console.error(error); showToast("That didn't save. Try again."); } else await loadFlow();
+    setTapped(undefined); setBusy(false);
+  };
+  return <Step s={s} theme={theme} status="waiting" amount={owe.amount} title={`${ownerOf(owe.from, bucketLabel)} to ${ownerOf(owe.to, bucketLabel)}`} note={owe.name} marked={tapped === undefined ? owe.marked : tapped} onMark={mark} onToggle={onOpen} />;
+}
+
+function OweSheet({ theme, s, supabase, session, bucketLabel, loadFlow, showToast, owe, onClose }) {
+  const [form, setForm] = useState({ amount: owe.amount || '', from: owe.from || 'person1', to: owe.to || 'save', name: owe.name || '' });
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const set = k => e => setForm({ ...form, [k]: e.target.value });
+  const run = async (query, said) => {
+    if (busy) return;
+    setBusy(true); setFailed(false);
+    const { error } = await query();
+    if (error) { console.error(error); setFailed(true); return setBusy(false); }
+    await loadFlow(); onClose(); showToast(said);
+  };
+  const save = e => {
+    e.preventDefault();
+    const row = { bucket: OWE, category: `${form.from}>${form.to}`, name: form.name.trim(), amount: Number(form.amount), cadence: 'once', updated_at: new Date().toISOString() };
+    const lines = supabase.from('flow_lines');
+    run(() => owe.id ? lines.update(row).eq('id', owe.id) : lines.insert({ ...row, user_id: session.user.id, start_date: todayNY(), active: true }), 'Saved');
+  };
+  const account = (k, label) => <Field label={label} theme={theme}><select style={s.input} value={form[k]} onChange={set(k)}>{OWE_ACCOUNTS.map(b => <option key={b} value={b}>{bucketLabel(b)}</option>)}</select></Field>;
+  const same = form.from === form.to;
+  return (
+    <Sheet label="Money you owe" theme={theme} onClose={onClose}>
+      <form onSubmit={save}>
+        <h2 style={s.title}>Money you owe</h2>
+        <Field label="Amount" theme={theme}><input style={s.input} required type="number" inputMode="decimal" min="0.01" step="0.01" value={form.amount} onChange={set('amount')} /></Field>
+        <div className="pair">{account('from', 'From')}{account('to', 'To')}</div>
+        <Field label="What for (optional)" theme={theme}><input style={s.input} value={form.name} maxLength={60} onChange={set('name')} /></Field>
+        {same && <p style={{ ...s.hint, margin: '0 0 0.75rem' }}>Pick two different accounts.</p>}
+        {failed && <div role="alert" style={s.error}>That didn't save. Try again.</div>}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+          <button type="submit" disabled={busy || same} style={s.primaryBtn}>Save</button>
+          <button type="button" onClick={onClose} style={s.secondaryBtn}>Cancel</button>
+          {owe.id && <button type="button" disabled={busy} onClick={() => run(() => supabase.from('flow_lines').delete().eq('id', owe.id), 'Removed')} style={{ ...s.linkBtn, color: theme.danger, marginLeft: 'auto' }}>Remove</button>}
+        </div>
+      </form>
+    </Sheet>
   );
 }
 
@@ -145,7 +205,7 @@ function CardPanel({ theme, s, api, card, summaries, loaded, syncing, reloadCard
       .then(async () => { waiting.current -= 1; if (waiting.current) return; await reload().catch(console.error); if (!waiting.current) setTapped({}); });
   };
   const transfers = data.transfers.map(withTap), payMarked = tapped[`${period.end} pay`] === undefined ? data.payment_marked : tapped[`${period.end} pay`];
-  const owner = b => b === 'person1' || b === 'person2' ? `${bucketLabel(b)}'s account` : bucketLabel(b);
+  const owner = b => ownerOf(b, bucketLabel);
   const payer = owner(data.paying_bucket);
   const toSort = data.transactions.filter(t => t.needs_review);
   const owes = !paid && !range && st.amount > 0;   // there is something to do for this statement
@@ -283,14 +343,14 @@ function Step({ s, theme, status, title, note, amount, covers, open, onToggle, m
     <>
       <div style={{ ...s.grow, color: done ? theme.textMuted : theme.text }}><div>{title}</div>{shown && <div style={{ ...s.hint, ...(old ? { color: theme.warning } : {}) }}>{shown}</div>}</div>
       <span style={{ ...s.num, fontSize: type.lg, fontWeight: 700, color: done ? theme.textMuted : theme.text }}>{fmt(amount)}</span>
-      {covers && <Icon name={open ? 'down' : 'right'} size={18} color={theme.textMuted} />}
+      {(covers || onToggle) && <Icon name={open ? 'down' : 'right'} size={18} color={theme.textMuted} />}
     </>
   );
-  if (!covers) return <div style={{ ...s.row, minHeight: 60 }}>{dot}{line}</div>;
+  if (!covers && !onToggle) return <div style={{ ...s.row, minHeight: 60 }}>{dot}{line}</div>;
   return (
     <div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: s.row.gap }}>{dot}<button onClick={onToggle} aria-expanded={open} style={{ ...s.row, ...s.rowBtn, flex: 1, minWidth: 0, minHeight: 60 }}>{line}</button></div>
-      {open && <ul style={{ listStyle: 'none', margin: 0, padding: '0 0 0.75rem 36px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: s.row.gap }}>{dot}<button onClick={onToggle} aria-expanded={covers ? open : undefined} style={{ ...s.row, ...s.rowBtn, flex: 1, minWidth: 0, minHeight: 60 }}>{line}</button></div>
+      {open && covers && <ul style={{ listStyle: 'none', margin: 0, padding: '0 0 0.75rem 36px' }}>
         {covers.map(c => <li key={c.id} style={{ display: 'flex', gap: 12, padding: '0.35rem 0' }}>
           <div style={s.grow}><div style={s.clip}>{c.name}</div><div style={s.hint}>{fmtDate(c.date)}{c.share ? `, ${c.share}% of ${fmt(c.full)} reimbursed in your paycheck` : ''}</div></div><Amount n={c.amount} theme={theme} s={s} />
         </li>)}

@@ -17,7 +17,7 @@
 import { Router } from 'express';
 import { monthly } from '../src/flow.js';
 import { spotPay, answer } from './pay.js';
-import { spotAcross, spotPayment, explainRise, reconcile, transferTypes } from './reconcile.js';
+import { spotAcross, spotPayment, explainRise, reconcile, transferTypes, oweUsed } from './reconcile.js';
 
 const router = Router();
 
@@ -375,12 +375,14 @@ async function trackMoves(supabase, card, view, { rules, votes, overrides, split
   for (let i = 0; i <= HISTORY; i++) { nominal.push(w); w = statementWindow(card, addDays(w.start, -1)); }
   const accounts = ['give', 'save', 'live', 'person1', 'person2', 'marriage_starter'].flatMap(transferTypes);
   const from = [addDays(nominal[HISTORY].start, -5), view.start].sort()[0];
-  const [saved, charges, moved] = await Promise.all([
+  const [saved, charges, all, owes] = await Promise.all([
     read('payoffs', () => supabase.from('payoffs').select('*').eq('card_id', card.card_id).then(must)),
     read(`charges ${from}`, () => cardTxnQuery(supabase, card.card_id, from, todayLocal()).then(must)),
     read(`moved ${from}`, () => supabase.from('transactions').select('plaid_transaction_id, date, amount, name, app_account_type, personal_finance_category, pending')
       .in('app_account_type', accounts).gte('date', from).order('date', { ascending: false }).limit(1000).then(must)),
+    read('owes', () => supabase.from('flow_lines').select('bucket, note').eq('bucket', 'owe').then(must)),
   ]);
+  const taken = oweUsed(owes), moved = all.filter(t => !taken.has(t.plaid_transaction_id));
   const list = nominal.filter(n => Math.abs(parse(n.end) - parse(view.end)) > 5 * 86400000).map(n => {
     const s = savedFor(saved, n.end);
     return { start: s?.period_start || n.start, end: s?.period_end || n.end, front: frontedBy(s) };

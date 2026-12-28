@@ -45,8 +45,9 @@ export function registerFlowRoutes(app) {
     const instruction = String(req.body?.instruction || '').trim();
     if (!instruction) return res.status(400).json({ error: 'Say what to change.' });
     try {
-      const { data: lines, error } = await req.supabase.from('flow_lines').select('*').order('bucket').order('sort');
+      const { data: all, error } = await req.supabase.from('flow_lines').select('*').order('bucket').order('sort');
       if (error) throw error;
+      const lines = all.filter(l => l.bucket !== 'owe');   // money owed between accounts is not part of the plan
       const { data: cfg } = await req.supabase.from('app_config').select('person_1_name, person_2_name').limit(1).maybeSingle();
       const today = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });
       const system = `You maintain a household's Give/Save/Live budget lines. Today is ${today}. person1 is ${cfg?.person_1_name || 'Person 1'}, person2 is ${cfg?.person_2_name || 'Person 2'}. Buckets: income_person1/income_person2 are paychecks (usually biweekly), give/save/live are the three buckets' outflows, person1/person2 are personal spending. Amounts are per occurrence at the given cadence. Use existing categories where they fit (Housing, Food, Cars, Utilities, Other, Tithe, Pledges, Retirement). Prefer update over delete+insert. If the request is ambiguous, make the smallest reasonable change and say what you assumed in the summary. Never touch lines the user did not mention.`;

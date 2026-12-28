@@ -205,6 +205,7 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
       // Let Flip tick off bills and repayments the bank now shows, then re-read everything.
       const done = await api('reconcile', {}).catch(e => { console.error(e); return { bills: [] }; });
       if (done.bills.length) showToast(done.bills.length === 1 ? `${done.bills[0].name} went through` : `${done.bills.length} bills went through`);
+      else if (done.owes?.length) showToast(done.owes.length === 1 ? `${bucketLabel(done.owes[0].from)} paid ${bucketLabel(done.owes[0].to)} back` : `${done.owes.length} things you owed are settled`);
       const c = await loadCards();
       await Promise.all([loadItems(), loadSnapshot(), loadSummaries(c), loadOwed(), loadFlow(), loadPay()]);
     } catch (e) { console.error(e); }

@@ -1,6 +1,6 @@
 import { Fragment, useState, useEffect, useMemo, useRef } from 'react';
 import { sankey, sankeyLinkHorizontal, sankeyJustify } from 'd3-sankey';
-import { buildFlow, monthly, bucketName, CADENCES, BUCKETS, todayNY } from '../flow';
+import { buildFlow, monthly, bucketName, CADENCES, BUCKETS, OWE, todayNY } from '../flow';
 import { fmt, fmtDate, fmtDateYear, type, Header, Field, Dot, Disclosure, Problem, Skeleton } from '../ui';
 
 // A what-if lives only on this device. It never touches the saved plan.
@@ -29,7 +29,7 @@ export default function PlanView({ theme, s, api, session, config, supabase, per
     setError(false);
     const { data, error: e } = await supabase.from('flow_lines').select('*').order('bucket').order('sort').order('id');
     if (e) { console.error('flow_lines', e); setError(true); return; }
-    setLines(data || []);
+    setLines((data || []).filter(l => l.bucket !== OWE));
   };
   useEffect(() => { load(); }, []);
 

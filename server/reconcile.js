@@ -2,7 +2,7 @@
 // Flip never asks you to mark something done. It looks for the transaction instead.
 // Everything here is cautious: a move, payment or bill only counts when the amount matches.
 
-import { advance, sentByHand } from '../src/flow.js';
+import { advance, sentByHand, openOwes, OWE } from '../src/flow.js';
 
 const detailed = t => { try { return JSON.parse(t.personal_finance_category || 'null')?.detailed || ''; } catch { return ''; } };
 const near = (a, b, within) => Math.abs(Math.abs(Number(a)) - Number(b)) <= within;
@@ -93,6 +93,24 @@ export function spotPayment({ cardId, payingBucket, amount, charges, after, txns
   return { status: hit.pending ? 'pending' : 'done', date: hit.date, amount: Math.abs(Number(hit.amount)), seen_on: Number(hit.amount) < 0 ? 'card' : 'account' };
 }
 
+// Something one account owed another. It counts only when the bank shows the exact transfer, posted,
+// on or after the day it was written down: both halves when both accounts are connected, and with no
+// other connected account involved when one side (Marriage Starter) is not. Returns the ids it used.
+export function spotOwe(owe, txns, used = new Set()) {
+  const outside = b => b === 'marriage_starter';
+  const at = (t, b) => transferTypes(b).includes(t.app_account_type);
+  const pool = txns.filter(t => !t.pending && !used.has(t.plaid_transaction_id) && isTransfer(t) && t.date >= (owe.start_date || '') && near(t.amount, owe.amount, 0.01));
+  const left = pool.filter(t => Number(t.amount) > 0), came = pool.filter(t => Number(t.amount) < 0);
+  const pair = (a, b) => a.app_account_type !== b.app_account_type && daysApart(a.date, b.date) <= 4;
+  const ids = (...l) => l.map(t => t.plaid_transaction_id);
+  if (outside(owe.to)) { const t = left.find(l => at(l, owe.from) && !came.some(c => pair(l, c))); return t ? ids(t) : null; }
+  if (outside(owe.from)) { const t = came.find(c => at(c, owe.to) && !left.some(l => pair(l, c))); return t ? ids(t) : null; }
+  for (const c of came) if (at(c, owe.to)) { const l = left.find(l => at(l, owe.from) && pair(l, c)); if (l) return ids(c, l); }
+  return null;
+}
+// Transactions that already settled something owed, so a card statement can't count them too.
+export const oweUsed = lines => new Set(lines.filter(l => l.bucket === OWE).flatMap(l => (settledBy(l) || '').split(',')).filter(Boolean));
+
 // A bill went through when its own account or a card shows the amount near the due date,
 // or when a similar amount carries the bill's name.
 // Words too common to identify a bill are ignored. Who gets paid ("Patientco from Save") helps too.
@@ -142,6 +160,17 @@ export async function reconcile(supabase, userId, { buildPayoff, today }) {
     bills.push({ name: l.name, date: hit.date, next_due: next });
   }
 
+  // Things one account owed another.
+  const owes = [];
+  oweUsed(lines).forEach(id => used.add(id));
+  for (const o of openOwes(lines)) {
+    const ids = spotOwe(o, txns, used);
+    if (!ids) continue;
+    ids.forEach(id => used.add(id));
+    must(await supabase.from('flow_lines').update({ active: false, note: remember(o, ids.join(',')) }).eq('id', o.id));
+    owes.push({ from: o.from, to: o.to });
+  }
+
   // A card paid with money Save fronted: remember what is owed back, now that the payment is in.
   for (const c of cards) {
     const v = await buildPayoff(supabase, c.card_id);
@@ -164,5 +193,5 @@ export async function reconcile(supabase, userId, { buildPayoff, today }) {
     });
     if (changed) must(await supabase.from('payoffs').update({ transfers }).eq('id', p.id));
   }
-  return { bills, repaid };
+  return { bills, repaid, owes };
 }

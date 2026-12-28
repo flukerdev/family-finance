@@ -88,6 +88,14 @@ export function buildFlow(lines, config, names, today = todayNY()) {
   return { nodes, links, totals, active: l => isActive(l, today) };
 }
 
+// Money one account owes another, outside any card statement ("Mat owes Save $3,500").
+// Kept with the plan lines under its own bucket, so the plan's math and bills never see it:
+// category is "from>to", name is what it was for, note holds your mark and what settled it.
+export const OWE = 'owe';
+export const OWE_ACCOUNTS = ['live', 'person1', 'person2', 'give', 'save', 'marriage_starter'];
+export const openOwes = lines => lines.filter(l => l.bucket === OWE && l.active !== false).sort((a, b) => a.id - b.id)
+  .map(l => { const [from, to] = (l.category || '').split('>'); return { ...l, from, to, amount: Number(l.amount), marked: (l.note || '').match(/\[sent:([^\]]+)\]/)?.[1] || null }; });
+
 // Lines with a date coming up
 export function upcoming(lines, today = todayNY(), days = 45) {
   const lim = new Date(`${today}T00:00:00`); lim.setDate(lim.getDate() + days);
