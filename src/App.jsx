@@ -135,6 +135,7 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
   const [summaries, setSummaries] = useState(cached.summaries || {});   // card_id -> payoff summary
   const [owed, setOwed] = useState(cached.owed || null);
   const [flowLines, setFlowLines] = useState(cached.flowLines || []);
+  const [payNews, setPayNews] = useState([]);
   const [syncing, setSyncing] = useState(false);
   const [loaded, setLoaded] = useState(!!cached.cards);
   const [toast, setToast] = useState('');
@@ -168,6 +169,7 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
     return out;
   }, [cards]);
   const loadFlow = useCallback(async () => { const { data } = await supabase.from('flow_lines').select('*'); setFlowLines(data || []); }, []);
+  const loadPay = useCallback(async () => { try { setPayNews((await api('pay')).news); } catch (e) { console.error(e); } }, []);
   const loadOwed = useCallback(async () => { try { const r = await authFetch(`${API_URL}/api/payoff/reimbursements`); if (r.ok) setOwed(await r.json()); } catch {} }, []);
 
   // Returns true when the banks were actually read (not throttled). `live` also asks for
@@ -194,7 +196,7 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
     try {
       // Database reads all at once; card summaries start as soon as the card list arrives.
       const cardsP = loadCards();
-      await Promise.all([cardsP, loadItems(), loadSnapshot(), loadOwed(), loadFlow(), cardsP.then(c => loadSummaries(c))]);
+      await Promise.all([cardsP, loadItems(), loadSnapshot(), loadOwed(), loadFlow(), loadPay(), cardsP.then(c => loadSummaries(c))]);
     } catch (e) { console.error(e); setLoadError(e.message || 'Could not load'); }
     setLoaded(true);
     const changed = await sync(force, live);                                                 // then talk to Plaid, in the background
@@ -204,7 +206,7 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
       const done = await api('reconcile', {}).catch(e => { console.error(e); return { bills: [] }; });
       if (done.bills.length) showToast(done.bills.length === 1 ? `${done.bills[0].name} went through` : `${done.bills.length} bills went through`);
       const c = await loadCards();
-      await Promise.all([loadItems(), loadSnapshot(), loadSummaries(c), loadOwed(), loadFlow()]);
+      await Promise.all([loadItems(), loadSnapshot(), loadSummaries(c), loadOwed(), loadFlow(), loadPay()]);
     } catch (e) { console.error(e); }
   }, [sync, loadCards, loadItems, loadSnapshot, loadSummaries, loadOwed, loadFlow]);
 
@@ -230,7 +232,7 @@ function Shell({ theme, s, session, themeMode, setThemeMode }) {
   // After a settings change that affects the math (percentages, cushion, due days, rules).
   const reloadAll = async () => { try { await loadSummaries(await loadCards()); } catch (e) { console.error(e); } };
   const onLock = () => { try { localStorage.removeItem(UNLOCK_KEY); } catch {} clearCache(); supabase.auth.signOut(); };
-  const shared = { theme, s, api, supabase, authFetch, session, config, cards, items, summaries, snapshot, owed, flowLines, loaded, loadProblem, syncing, balancesAsOf, attention: meta.attention || {}, personNames, bucketLabel, bucketColor,
+  const shared = { theme, s, api, supabase, authFetch, session, config, cards, items, summaries, snapshot, owed, flowLines, payNews, loadPay, loaded, loadProblem, syncing, balancesAsOf, attention: meta.attention || {}, personNames, bucketLabel, bucketColor,
     refreshAll, reloadCard, reloadAll, loadConfig, loadCards, loadItems, loadOwed, loadFlow, showToast, go, route };
 
   const tab = view === 'transactions' ? 'spending' : view;

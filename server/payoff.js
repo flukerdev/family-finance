@@ -16,6 +16,7 @@
 
 import { Router } from 'express';
 import { monthly } from '../src/flow.js';
+import { spotPay, answer } from './pay.js';
 import { spotAcross, spotPayment, explainRise, reconcile, transferTypes } from './reconcile.js';
 
 const router = Router();
@@ -545,6 +546,40 @@ function pfc(t) {
   try { return t.personal_finance_category ? JSON.parse(t.personal_finance_category) : null; } catch { return null; }
 }
 const isCardType = (type, cardIds) => cardIds.has(type) || cardIds.has(type.replace(/_total$/, ''));
+
+// What paychecks have done lately: a new regular amount, or something extra.
+async function payNews(supabase) {
+  const must = ({ data, error }) => { if (error) throw new Error(error.message); return data || []; };
+  const today = todayLocal(), since = addDays(today, -130);
+  const [deposits, lines, cfg, tagged] = await Promise.all([
+    supabase.from('transactions').select('plaid_transaction_id, date, amount, name, app_account_type, personal_finance_category, pending')
+      .in('app_account_type', ['give', 'save', 'live', 'primary', 'person1', 'person2'].flatMap(transferTypes)).lt('amount', 0).gte('date', since).order('date', { ascending: false }).limit(1000).then(must),
+    supabase.from('flow_lines').select('*').in('bucket', ['income_person1', 'income_person2']).then(must),
+    supabase.from('app_config').select('split_give, split_save, person_1_name, person_2_name').order('created_at', { ascending: false }).limit(1).then(must),
+    supabase.from('transaction_allocations').select('plaid_transaction_id').eq('bucket', 'reimbursed').then(must),
+  ]);
+  const reimbursed = tagged.length ? await supabase.from('transactions').select('date, amount').in('plaid_transaction_id', tagged.slice(-200).map(t => t.plaid_transaction_id)).gte('date', since).then(must) : [];
+  const c = cfg[0] || {};
+  return { lines, news: spotPay(deposits, lines, { today, reimbursed, names: { person1: c.person_1_name, person2: c.person_2_name }, split: { give: Number(c.split_give ?? 0.2), save: Number(c.split_save ?? 0.15) } }) };
+}
+router.get('/pay', async (req, res) => {
+  try { res.json({ news: (await payNews(req.supabase)).news }); }
+  catch (err) { console.error('GET /api/pay', err); res.status(500).json({ error: err.message }); }
+});
+// { line_id, kind, date?, update? }: put the new amount in the plan, or stop mentioning it.
+router.post('/pay', async (req, res) => {
+  try {
+    const { line_id, kind, date, update } = req.body || {};
+    const { lines, news } = await payNews(req.supabase);
+    const item = news.find(n => String(n.line_id) === String(line_id) && n.kind === kind && (kind === 'change' || n.date === date));
+    if (!item) return res.status(409).json({ error: 'That is no longer current' });
+    const line = lines.find(l => l.id === item.line_id);
+    const patch = kind === 'change' ? (update ? { amount: item.usual } : { note: answer(line, 'level', item.usual) }) : { note: answer(line, 'extra', item.date) };
+    const { error } = await req.supabase.from('flow_lines').update(patch).eq('id', line.id);
+    if (error) throw new Error(error.message);
+    res.json({ success: true });
+  } catch (err) { console.error('POST /api/pay', err); res.status(500).json({ error: err.message }); }
+});
 
 router.get('/pnl', async (req, res) => {
   try {

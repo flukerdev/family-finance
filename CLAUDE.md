@@ -47,6 +47,7 @@ This is Mat's personal project. He is learning web development — **always expl
 │   ├── index.js           ← Express backend (Plaid API, auth, consent, transactions)
 │   ├── bank.js           ← Every Plaid read, what it costs, and the monthly cap
 │   ├── payoff.js          ← Card statements, sorting charges into buckets, monthly spending
+│   ├── pay.js             ← Spots raises, cuts and bonuses from paycheck deposits
 │   └── reconcile.js       ← Watches the bank: spots transfers, card payments, bills and repayments
 ├── public/                ← App icon
 ├── src/
@@ -123,6 +124,7 @@ ALLOWED_ORIGINS=<extra-cors-origins>  # optional, comma-separated URLs
 - A transfer is checked off only when the money arrived in the right account, and one transaction can only check off one move (`spotAcross`). Paid statements keep showing their moves, so missed ones stay visible.
 - A move a few cents or 1% off still counts when both halves are in the right accounts; the row then says what was really moved. Tapping a move lists the charges it covers (`covered` in CardsView).
 - Autopay bills learn their real day from the bank, and the payment that settled a line is remembered in `flow_lines.note` as `[paid:<id>]` so it cannot settle two.
+- Pay changes are suggestions (`server/pay.js`). Two matching paychecks that differ from the plan offer an update; one big deposit is shown as an extra unless it matches charges tagged Reimbursed. Answers are kept in the income line's note (`[level:…]`, `[extra:…]`).
 - The Plan's what-if (`/plan?whatif=1`) lives in this browser's storage only. It must never write to `flow_lines` or `app_config`.
 - A bill says "Send" only when a person sends it (`sentByHand` in `src/flow.js`, read from "How it gets paid": Zelle, Venmo, check, or blank). Everything else is automatic and stays quiet unless it was missed.
 - Ask only when unsure. Show a bill only when a person has to act on it.
@@ -472,6 +474,7 @@ User-defined credit cards with due dates and which bucket pays them.
 - `GET /api/payoff/:card_id/statements` — the last six statements for the history bars
 - `POST /api/reconcile` — run after each sync: moves bill due dates on and settles repayments once the bank shows them. Transfers and card payments are detected live in `GET /api/payoff/:card_id` (`transfers[].status`, `payment`)
 - `GET /api/payoff/history`
+- `GET /api/pay`, `POST /api/pay` — paycheck news, and answering it (`{ line_id, kind, date?, update? }`)
 - `GET /api/pnl?month=YYYY-MM` — household income statement for a calendar month: income (negative amounts on checking), spending by bucket and by Plaid category (card charges allocated like payoff), net, Live planned (the Live lines in flow_lines) vs actual, and the excluded internal transfers / card payments
 - Buckets: `give, save, live, person1, person2, marriage_starter`. Money never moves; the app only computes and records.
 

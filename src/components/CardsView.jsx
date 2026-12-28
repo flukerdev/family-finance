@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { cardColor, brand } from '../theme';
 import { billsNeedingYou } from '../flow';
+import { payHeadline } from './PlanView';
 import { fmt, fmtDate, fmtDay, relTime, dueText, dueColor, sortCards, type, Header, Field, Dot, Icon, Line, Problem, Disclosure, Sheet, Skeleton } from '../ui';
 
 // ─── Cards: the screen Flip opens to ─────────────────────────────────────────
@@ -14,7 +15,7 @@ const RARE = ['marriage_starter', 'venmo', 'reimbursed'];
 const isDate = v => /^\d{4}-\d{2}-\d{2}$/.test(v || '');
 
 export default function CardsView(props) {
-  const { theme, s, cards, summaries, loaded, loadProblem, snapshot, owed, flowLines, syncing, balancesAsOf, attention, items, refreshAll, bucketLabel, bucketColor, route, go } = props;
+  const { theme, s, cards, summaries, loaded, loadProblem, snapshot, owed, flowLines, payNews, syncing, balancesAsOf, attention, items, refreshAll, bucketLabel, bucketColor, route, go } = props;
   const [showMoney, setShowMoney] = useState(false);
   const linked = sortCards(cards, summaries).filter(c => summaries[c.card_id]?.linked !== false);
   const first = useRef(null);   // the starting card stays put even when paying it changes the order
@@ -39,10 +40,11 @@ export default function CardsView(props) {
 
       {picked && <CardPanel key={picked.card_id} {...props} card={picked} />}
 
-      {(stuck.length > 0 || bills.length > 0 || repay.length > 0) && <>
+      {(payNews.length > 0 || stuck.length > 0 || bills.length > 0 || repay.length > 0) && <>
         <h2 style={s.label}>Also needs you</h2>
         <div className="divided" style={{ ...s.card, padding: '0 1rem' }}>
           {stuck.map(i => <Need key={i.item_id} s={s} {...(attention[i.item_id] === 'login' ? { what: `Sign in to ${i.institution_name} again`, note: 'Its numbers have stopped updating', color: theme.danger } : { what: `Let ${i.institution_name} share statements`, note: 'Until then, Flip adds up the charges', color: theme.textMuted })} onClick={() => go('/settings')} theme={theme} />)}
+          {payNews.map(n => <Need key={`${n.kind}${n.line_id}${n.date || ''}`} s={s} theme={theme} what={payHeadline(n, bucketLabel)} note="See what it changes" color={theme.textMuted} onClick={() => go('/plan')} />)}
           {repay.map(i => <Need key={`${i.payoff_id}-${i.index}`} s={s} what={`Move ${fmt(i.amount)} from ${bucketLabel(i.from)} to ${bucketLabel(i.to)}`} note={`${bucketLabel(i.to)} covered a card for it on ${fmtDate(i.paid_at?.slice(0, 10))}`} color={theme.textMuted} />)}
           {bills.map(l => l.why === 'send' ? <Need key={l.id} s={s} what={`Send ${fmt(l.amount)} for ${l.name}`} note={dueText(l.days, l.next_due) + (l.paid_how ? `, ${l.paid_how}` : '')} color={dueColor(theme, l.days)} />
             : l.why === 'short' ? <Need key={l.id} s={s} what={`${bucketLabel(l.bucket)} is ${fmt(l.short)} short for ${l.name}`} note={`${fmt(l.amount)} comes out ${fmtDay(l.next_due)}`} color={theme.danger} />

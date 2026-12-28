@@ -1,7 +1,7 @@
 import { Fragment, useState, useEffect, useMemo, useRef } from 'react';
 import { sankey, sankeyLinkHorizontal, sankeyJustify } from 'd3-sankey';
 import { buildFlow, monthly, bucketName, CADENCES, BUCKETS, todayNY } from '../flow';
-import { fmt, fmtDateYear, type, Header, Field, Dot, Disclosure, Problem, Skeleton } from '../ui';
+import { fmt, fmtDate, fmtDateYear, type, Header, Field, Dot, Disclosure, Problem, Skeleton } from '../ui';
 
 // A what-if lives only on this device. It never touches the saved plan.
 const WHAT_IF = 'flip.whatif';
@@ -15,7 +15,7 @@ const ORDER = { income: 0, danger: 1, give: 2, save: 3, live: 4, person: 5 };
 const hue = n => n.id.split(':')[0] === 'person2' ? 'person2' : n.group;   // Mara's money keeps her color
 const cadenceName = c => CADENCES.find(([k]) => k === c)?.[1] || c;
 
-export default function PlanView({ theme, s, api, session, config, supabase, personNames: names, showToast, go, route }) {
+export default function PlanView({ theme, s, api, session, config, supabase, personNames: names, showToast, go, route, payNews, loadPay }) {
   const [savedLines, setLines] = useState(null);
   const trying = route.query.whatif === '1';
   const [wi, setWi] = useState(readWhatIf);          // { raise1, raise2, keep, give, save, changes: { id: row }, added: [rows] }
@@ -96,6 +96,7 @@ export default function PlanView({ theme, s, api, session, config, supabase, per
       <Header title="Plan" theme={theme} s={s} go={go} />
       {error && <Problem s={s} onRetry={load}>Couldn't load your plan.</Problem>}
       {!lines && !error && <Skeleton theme={theme} heights={[110, 330]} />}
+      {t && !trying && payNews.map(n => <PayCard key={`${n.kind}${n.line_id}${n.date || ''}`} {...{ n, theme, s, api, names, showToast }} onDone={async () => { await Promise.all([load(), loadPay()]); }} />)}
       {t && trying && today && <WhatIf {...{ theme, s, names, wi, change, nowPct, keep, today, t }} onClear={() => { change(() => ({})); setEdit(null); }} onLeave={() => { setEdit(null); go('/plan', {}, { replace: true }); }} />}
       {t && <div className="cols">
         <div>
@@ -136,6 +137,35 @@ export default function PlanView({ theme, s, api, session, config, supabase, per
         </div>
       </div>}
     </>
+  );
+}
+
+export const payHeadline = (n, label) => n.kind === 'change'
+  ? `${label(n.person)}'s paycheck is ${fmt(Math.abs(n.difference))} ${n.difference > 0 ? 'more' : 'less'} than your plan`
+  : `${label(n.person)} got ${fmt(n.amount)} extra on ${fmtDate(n.date)}`;
+
+// A new paycheck amount, or something extra, and what it means for Give and Save.
+function PayCard({ n, theme, s, api, names, showToast, onDone }) {
+  const [busy, setBusy] = useState(false);
+  const send = async (update) => {
+    setBusy(true);
+    try { await api('pay', { line_id: n.line_id, kind: n.kind, date: n.date, update }); if (update) showToast('Plan updated'); await onDone(); }
+    catch (e) { console.error(e); showToast("That didn't save. Try again."); }
+    setBusy(false);
+  };
+  const parts = `${fmt(n.each.give)} to Give and ${fmt(n.each.save)} to Save`;
+  const change = n.kind === 'change';
+  return (
+    <section style={s.card}>
+      <h2 style={s.title}>{payHeadline(n, p => names[p])}</h2>
+      {change && <p style={{ margin: '0 0 0.5rem' }}>The last two were about {fmt(n.usual)}. Your plan says {fmt(n.before)}.</p>}
+      {!change && <p style={{ margin: '0 0 0.5rem' }}>A bonus, or work paying you back{n.maybeRaise ? ', or the start of a raise. If the next paycheck matches, Flip will offer to update your plan' : ''}.</p>}
+      <p style={{ ...s.hint, margin: '0 0 0.75rem' }}>{n.divided ? 'Your paycheck already splits this between accounts.' : change ? `Each paycheck should now send ${parts}. Change those transfers at your bank.` : `If it's a bonus, that's ${parts}.`}</p>
+      <div style={{ display: 'flex', gap: 8 }}>
+        {change && <button disabled={busy} style={s.primaryBtn} onClick={() => send(true)}>Update the plan</button>}
+        <button disabled={busy} style={change ? { ...s.linkBtn, margin: 0 } : s.secondaryBtn} onClick={() => send(false)}>{change ? 'Keep my plan' : 'Got it'}</button>
+      </div>
+    </section>
   );
 }
 
