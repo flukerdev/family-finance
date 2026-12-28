@@ -250,11 +250,34 @@ router.post('/payoff/allocate', async (req, res) => {
 });
 
 // ─── Complete a payoff ───────────────────────────────────────────────────────
+// Marks: "I sent this one". Kept beside the statement (payoffs.allocations.marked) as
+// { key, amount, on }. A mark is only a note from you. The bank still decides what is done.
+export const moveKey = m => m === 'pay' ? 'pay' : `${m.kind || 'transfer'}:${m.from}>${m.to}`;
+const marksOf = row => row?.allocations?.marked || [];
+// A mark stands while the amount is still the one you sent. Sorting a charge afterwards can change it.
+const markedOn = (row, key, amount) => marksOf(row).find(x => x.key === key && Math.abs(x.amount - amount) <= 0.5)?.on || null;
+router.post('/payoff/mark', async (req, res) => {
+  try {
+    const { card_id, period_start, period_end, due_date = null, key, amount, marked } = req.body || {};
+    if (!card_id || !period_start || !period_end || !/^(pay|\w+:\w+>\w+)$/.test(key || '') || !(Number(amount) > 0)) return res.status(400).json({ error: 'card_id, period_start, period_end, key, amount required' });
+    const { data: rows, error } = await req.supabase.from('payoffs').select('*').eq('card_id', card_id);
+    if (error) throw new Error(error.message);
+    const row = savedFor(rows || [], period_end);
+    const list = marksOf(row).filter(x => x.key !== key).concat(marked ? [{ key, amount: num(amount), on: todayLocal() }] : []);
+    const allocations = { ...(row?.allocations || {}), marked: list };
+    const saved = row ? await req.supabase.from('payoffs').update({ allocations }).eq('id', row.id)
+      : await req.supabase.from('payoffs').insert({ user_id: req.userId, card_id, period_start, period_end, due_date, allocations });
+    if (saved.error) throw new Error(saved.error.message);
+    res.json({ success: true });
+  } catch (err) { console.error('POST /api/payoff/mark', err); res.status(500).json({ error: err.message }); }
+});
+
 router.post('/payoff/complete', async (req, res) => {
   const { card_id, period_start, period_end, due_date = null, statement_amount = null, allocations = {}, transfers = [] } = req.body || {};
   if (!card_id || !period_start || !period_end) return res.status(400).json({ error: 'card_id, period_start, period_end required' });
+  const { data: before } = await req.supabase.from('payoffs').select('allocations').eq('card_id', card_id).eq('period_end', period_end).maybeSingle();
   const { data, error } = await req.supabase.from('payoffs')
-    .upsert({ user_id: req.userId, card_id, period_start, period_end, due_date, statement_amount, allocations, transfers, paid_at: new Date().toISOString() },
+    .upsert({ user_id: req.userId, card_id, period_start, period_end, due_date, statement_amount, allocations: { ...allocations, marked: marksOf(before) }, transfers, paid_at: new Date().toISOString() },
       { onConflict: 'user_id,card_id,period_end' })
     .select().single();
   if (error) return res.status(500).json({ error: error.message });
@@ -459,7 +482,7 @@ async function buildPayoff(supabase, cardId, query = {}, read = reader()) {
         days_until_due: daysUntilDue,
         balances_as_of: asOf || snap?.created_at || null,
       },
-      routing: { front_from: frontFrom, can_front: canFront, slow_sources: SLOW_SOURCES, reimbursements: paybacks },
+      routing: { front_from: frontFrom, can_front: canFront, slow_sources: SLOW_SOURCES, reimbursements: paybacks.map(m => ({ ...m, marked: markedOn(prior, moveKey(m), m.amount) })) },
       needs_review_count: needsReview.length,
       needs_review_ids: needsReview.map(t => t.plaid_transaction_id),
       payments: payments.map(t => ({ date: t.date, amount: Math.abs(Number(t.amount)), name: t.merchant_name || t.name })),
@@ -470,8 +493,10 @@ async function buildPayoff(supabase, cardId, query = {}, read = reader()) {
       transactions: allocated,
       pending_count: (txns || []).length - list.length,
       totals,
-      transfers: tracked,
+      transfers: tracked.map(m => ({ ...m, marked: markedOn(prior, moveKey(m), m.amount) })),
       payment,
+      payment_marked: markedOn(prior, 'pay', statementAmount),
+      marks: marksOf(prior),
       transactions_total: total,
       current_balance: snapCard?.total ?? null,
       // Paid means the bank shows it, or you said so by hand.

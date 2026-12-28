@@ -122,6 +122,7 @@ ALLOWED_ORIGINS=<extra-cors-origins>  # optional, comma-separated URLs
 ## UI RULES
 - Flip never asks anyone to mark something as done. It watches the bank (`server/reconcile.js`) and updates itself. The only manual override sits under "Something look wrong?".
 - A transfer is checked off only when the money arrived in the right account, and one transaction can only check off one move (`spotAcross`). Paid statements keep showing their moves, so missed ones stay visible.
+- Tapping a circle marks a move as sent (grey, `payoffs.allocations.marked`). It is optional and never counts as money moved: only the bank turns it green. After five days unseen, the row says so.
 - A move a few cents or 1% off still counts when both halves are in the right accounts; the row then says what was really moved. Tapping a move lists the charges it covers (`covered` in CardsView).
 - Autopay bills learn their real day from the bank, and the payment that settled a line is remembered in `flow_lines.note` as `[paid:<id>]` so it cannot settle two.
 - Pay changes are suggestions (`server/pay.js`). Two matching paychecks that differ from the plan offer an update; one big deposit is shown as an extra unless it matches charges tagged Reimbursed. Answers are kept in the income line's note (`[level:…]`, `[extra:…]`).

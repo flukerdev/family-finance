@@ -147,7 +147,7 @@ export async function reconcile(supabase, userId, { buildPayoff, today }) {
     const v = await buildPayoff(supabase, c.card_id);
     if (!v?.routing.reimbursements.length || v.payment?.status !== 'done' || v.completed?.id) continue;
     must(await supabase.from('payoffs').upsert({ user_id: userId, card_id: c.card_id, period_start: v.period.start, period_end: v.period.end, due_date: v.period.due,
-      statement_amount: v.statement.amount, allocations: v.totals, transfers: [...v.transfers, ...v.routing.reimbursements], paid_at: v.completed.paid_at }, { onConflict: 'user_id,card_id,period_end' }));
+      statement_amount: v.statement.amount, allocations: { ...v.totals, marked: v.marks }, transfers: [...v.transfers, ...v.routing.reimbursements], paid_at: v.completed.paid_at }, { onConflict: 'user_id,card_id,period_end' }));
   }
 
   // Money owed back to Save: settled when that amount lands in Save.

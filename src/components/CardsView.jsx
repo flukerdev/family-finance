@@ -98,6 +98,8 @@ function CardPanel({ theme, s, api, card, summaries, loaded, syncing, reloadCard
   const [sorting, setSorting] = useState(false);
   const [picker, setPicker] = useState(null);       // one charge being moved
   const [open, setOpen] = useState('');
+  const [tapped, setTapped] = useState({});
+  const saves = useRef(Promise.resolve()), waiting = useRef(0);
 
   // Past statements arrive together, ahead of time, so tapping a bar shows it at once.
   const ready = useRef({});
@@ -130,12 +132,24 @@ function CardPanel({ theme, s, api, card, summaries, loaded, syncing, reloadCard
   };
   if (!data) return pastError ? <Problem s={s} onRetry={loadPast}>Couldn't load this statement.</Problem> : (loaded && !range ? <Problem s={s} onRetry={() => act('load', () => reloadCard(card))}>Couldn't load this card.</Problem> : <Skeleton theme={theme} heights={[330]} />);
 
-  const { statement: st, completed: paid, payment, transfers, routing, reimbursed_split: split, period } = data;
+  const { statement: st, completed: paid, payment, routing, reimbursed_split: split, period } = data;
+  // Your own marks show the moment you tap; the save follows, one at a time so none is lost.
+  const keyOf = m => m === 'pay' ? 'pay' : `${m.kind || 'transfer'}:${m.from}>${m.to}`;
+  const withTap = m => { const t = tapped[`${period.end} ${keyOf(m)}`]; return t === undefined ? m : { ...m, marked: t }; };
+  const mark = (m, amount, on) => {
+    const slot = `${period.end} ${keyOf(m)}`;
+    setTapped(t => ({ ...t, [slot]: on ? new Date().toLocaleDateString('en-CA') : null })); setFailed(false);
+    const body = { card_id: id, period_start: period.start, period_end: period.end, due_date: period.due, key: keyOf(m), amount, marked: on };
+    waiting.current += 1;
+    saves.current = saves.current.then(() => api('payoff/mark', body)).catch(e => { console.error(e); setFailed(true); setTapped(t => { const n = { ...t }; delete n[slot]; return n; }); })
+      .then(async () => { waiting.current -= 1; if (waiting.current) return; await reload().catch(console.error); if (!waiting.current) setTapped({}); });
+  };
+  const transfers = data.transfers.map(withTap), payMarked = tapped[`${period.end} pay`] === undefined ? data.payment_marked : tapped[`${period.end} pay`];
   const owner = b => b === 'person1' || b === 'person2' ? `${bucketLabel(b)}'s account` : bucketLabel(b);
   const payer = owner(data.paying_bucket);
   const toSort = data.transactions.filter(t => t.needs_review);
   const owes = !paid && !range && st.amount > 0;   // there is something to do for this statement
-  const paidBack = paid ? (routing?.reimbursements || []).map(r => ({ ...r, status: r.status === 'done' ? 'done' : 'waiting' })) : [];
+  const paidBack = paid ? (routing?.reimbursements || []).map(r => withTap({ ...r, status: r.status === 'done' ? 'done' : 'waiting' })) : [];
   const moves = [...transfers, ...paidBack];
   const showMoves = owes || moves.length > 0;       // kept after paying, so you can see what was moved and what was missed
   const missing = moves.some(t => t.status !== 'done');
@@ -150,21 +164,21 @@ function CardPanel({ theme, s, api, card, summaries, loaded, syncing, reloadCard
       {failed && <Problem s={s}>That didn't save. Try again.</Problem>}
       <div className="cols">
         <div>
-          <Verdict {...{ theme, s, data, range, bucketLabel }} />
+          <Verdict {...{ theme, s, range, bucketLabel, payMarked }} data={{ ...data, transfers }} />
           {owes && <Gauge {...{ theme, s, data, payer, bucketColor, bucketLabel }} />}
 
           {toSort.length > 0 && <button onClick={() => setSorting(true)} style={{ ...s.primaryBtn, width: '100%', marginBottom: '1rem' }}>Sort {toSort.length} {range || paid ? '' : 'new '}charge{toSort.length === 1 ? '' : 's'}</button>}
 
           {showMoves && <div style={{ ...s.card, padding: '0.25rem 1rem' }}>
             <div className="divided">
-              {moves.map((t, i) => <Step key={i} s={s} theme={theme} status={t.status} amount={t.amount} open={open === `move${i}`} onToggle={() => toggle(`move${i}`)} covers={covered(t, data)} title={`${owner(t.from)} to ${owner(t.to)}`}
+              {moves.map((t, i) => <Step key={i} s={s} theme={theme} status={t.status} amount={t.amount} open={open === `move${i}`} onToggle={() => toggle(`move${i}`)} covers={covered(t, data)} marked={t.marked} onMark={on => mark(t, t.amount, on)} title={`${owner(t.from)} to ${owner(t.to)}`}
                 note={t.status === 'done' ? `Arrived ${fmtDate(t.date)}${t.moved ? ` as ${fmt(t.moved)}` : ''}` : t.status === 'pending' ? 'On its way' : t.kind === 'reimbursement' ? `Pays ${bucketLabel(t.to)} back` : t.kind === 'front' ? `Covering for ${bucketLabel(t.fronted_for)}` : range || paid ? 'Not seen at the bank' : routing?.slow_sources?.includes(t.from) ? 'Takes days to clear' : ''} />)}
-              <Step s={s} theme={theme} status={paid ? 'done' : payment?.status || 'waiting'} amount={paid?.statement_amount ?? st.amount} title={`Pay ${card.label}`} note={paid ? `Paid ${fmtDate(String(paid.paid_at).slice(0, 10))}` : payment ? 'On its way' : `From ${payer}`} />
+              <Step s={s} theme={theme} status={paid ? 'done' : payment?.status || 'waiting'} amount={paid?.statement_amount ?? st.amount} title={`Pay ${card.label}`} marked={payMarked} onMark={on => mark('pay', st.amount, on)} note={paid ? `Paid ${fmtDate(String(paid.paid_at).slice(0, 10))}` : payment ? 'On its way' : `From ${payer}`} />
             </div>
             {split && <p style={s.hint}>Includes {fmt(split.total)} reimbursed through your paycheck.</p>}
             {owes && routing?.can_front && <button disabled={!!busy} onClick={() => setFront(!routing.front_from)} style={s.linkBtn}>{routing.front_from ? 'Use Marriage Starter directly' : 'Need the cash now? Use Save first'}</button>}
           </div>}
-          {(owes || (showMoves && missing)) && <p style={{ ...s.hint, margin: '0 0 1.5rem' }}>{transfers.length ? 'Make these at your bank. They check themselves off' : 'Do this at your bank. It checks itself off'} here once the bank shows {transfers.length ? 'them' : 'it'}.</p>}
+          {(owes || (showMoves && missing)) && <p style={{ ...s.hint, margin: '0 0 1.5rem' }}>Tap a circle once you've sent it. It turns green when the bank shows it.</p>}
         </div>
 
         <div>
@@ -198,13 +212,14 @@ function CardPanel({ theme, s, api, card, summaries, loaded, syncing, reloadCard
 }
 
 // The answer in a few words.
-function Verdict({ theme, s, data, range, bucketLabel }) {
+function Verdict({ theme, s, data, range, bucketLabel, payMarked }) {
   const { readiness: rd, statement: st, completed: paid, payment, transfers, period } = data;
-  const left = transfers.filter(t => t.status === 'waiting').reduce((n, t) => n + t.amount, 0);
+  const left = transfers.filter(t => t.status === 'waiting' && !t.marked).reduce((n, t) => n + t.amount, 0);
   const [text, color] = paid ? ['Paid', theme.success]
     : range ? [fmt(st.amount), theme.text]
     : st.amount <= 0 ? ['Nothing due', theme.success]
     : payment ? ['Payment on its way', theme.success]
+    : payMarked ? ['Waiting on the bank', theme.text]
     : rd.after_payment == null ? ['No balance yet', theme.text]
     : rd.short ? [`${fmt(-rd.after_payment)} short`, theme.danger]
     : left > 0 ? [`Move ${fmt(left)}`, theme.text] : ['Ready to pay', theme.success];
@@ -249,24 +264,32 @@ function Gauge({ theme, s, data, payer, bucketColor, bucketLabel }) {
 
 // An empty ring, a half ring while the bank processes it, a filled check when it lands.
 // Tap a move to see the charges it covers.
-function Step({ s, theme, status, title, note, amount, covers, open, onToggle }) {
-  const done = status === 'done';
+// The circle: empty, grey once you say you sent it, half green while the bank works on it, green when it lands.
+function Step({ s, theme, status, title, note, amount, covers, open, onToggle, marked, onMark }) {
+  const done = status === 'done', mine = status === 'waiting' && !!marked;
+  const old = mine && Date.now() - new Date(`${marked}T12:00:00`) > 5 * 86400000;
+  const shown = mine ? `Marked ${fmtDate(marked)}, ${old ? 'the bank still isn\'t showing it' : 'waiting for the bank'}` : note;
+  const circle = (
+      <svg role="img" aria-label={done ? 'Done' : status === 'pending' ? 'On its way' : mine ? 'Marked, waiting for the bank' : 'Not yet'} width="24" height="24" viewBox="0 0 24 24" fill="none" style={{ flex: '0 0 auto' }}>
+        <circle cx="12" cy="12" r="10" stroke={done || status === 'pending' ? theme.success : theme.textMuted} strokeWidth="2" fill={done ? theme.success : mine ? theme.textMuted : 'none'} />
+        {status === 'pending' && <path d="M12 6a6 6 0 0 1 0 12z" fill={theme.success} />}
+        {(done || mine) && <path d="M7.5 12.5l3 3 6-6.5" stroke={theme.cardBg} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />}
+      </svg>
+  );
+  const dot = status === 'waiting' && onMark
+    ? <button onClick={() => onMark(!marked)} aria-pressed={mine} aria-label={`${title}, sent`} style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', flex: '0 0 auto', width: 44, height: 44, margin: '0 -10px', padding: 0, background: 'none', border: 'none', cursor: 'pointer' }}>{circle}</button>
+    : circle;
   const line = (
     <>
-      <svg role="img" aria-label={done ? 'Done' : status === 'pending' ? 'On its way' : 'Not yet'} width="24" height="24" viewBox="0 0 24 24" fill="none" style={{ flex: '0 0 auto' }}>
-        <circle cx="12" cy="12" r="10" stroke={done || status === 'pending' ? theme.success : theme.textMuted} strokeWidth="2" fill={done ? theme.success : 'none'} />
-        {status === 'pending' && <path d="M12 6a6 6 0 0 1 0 12z" fill={theme.success} />}
-        {done && <path d="M7.5 12.5l3 3 6-6.5" stroke={theme.cardBg} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />}
-      </svg>
-      <div style={{ ...s.grow, color: done ? theme.textMuted : theme.text }}><div>{title}</div>{note && <div style={s.hint}>{note}</div>}</div>
+      <div style={{ ...s.grow, color: done ? theme.textMuted : theme.text }}><div>{title}</div>{shown && <div style={{ ...s.hint, ...(old ? { color: theme.warning } : {}) }}>{shown}</div>}</div>
       <span style={{ ...s.num, fontSize: type.lg, fontWeight: 700, color: done ? theme.textMuted : theme.text }}>{fmt(amount)}</span>
       {covers && <Icon name={open ? 'down' : 'right'} size={18} color={theme.textMuted} />}
     </>
   );
-  if (!covers) return <div style={{ ...s.row, minHeight: 60 }}>{line}</div>;
+  if (!covers) return <div style={{ ...s.row, minHeight: 60 }}>{dot}{line}</div>;
   return (
     <div>
-      <button onClick={onToggle} aria-expanded={open} style={{ ...s.row, ...s.rowBtn, minHeight: 60 }}>{line}</button>
+      <div style={{ display: 'flex', alignItems: 'center', gap: s.row.gap }}>{dot}<button onClick={onToggle} aria-expanded={open} style={{ ...s.row, ...s.rowBtn, flex: 1, minWidth: 0, minHeight: 60 }}>{line}</button></div>
       {open && <ul style={{ listStyle: 'none', margin: 0, padding: '0 0 0.75rem 36px' }}>
         {covers.map(c => <li key={c.id} style={{ display: 'flex', gap: 12, padding: '0.35rem 0' }}>
           <div style={s.grow}><div style={s.clip}>{c.name}</div><div style={s.hint}>{fmtDate(c.date)}{c.share ? `, ${c.share}% of ${fmt(c.full)} reimbursed in your paycheck` : ''}</div></div><Amount n={c.amount} theme={theme} s={s} />

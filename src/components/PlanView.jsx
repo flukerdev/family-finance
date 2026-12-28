@@ -160,7 +160,7 @@ function PayCard({ n, theme, s, api, names, showToast, onDone }) {
       <h2 style={s.title}>{payHeadline(n, p => names[p])}</h2>
       {change && <p style={{ margin: '0 0 0.5rem' }}>The last two were about {fmt(n.usual)}. Your plan says {fmt(n.before)}.</p>}
       {!change && <p style={{ margin: '0 0 0.5rem' }}>A bonus, or work paying you back{n.maybeRaise ? ', or the start of a raise. If the next paycheck matches, Flip will offer to update your plan' : ''}.</p>}
-      <p style={{ ...s.hint, margin: '0 0 0.75rem' }}>{n.divided ? 'Your paycheck already splits this between accounts.' : change ? `Each paycheck should now send ${parts}. Change those transfers at your bank.` : `If it's a bonus, that's ${parts}.`}</p>
+      <p style={{ ...s.hint, margin: '0 0 0.75rem' }}>{n.divided ? 'Your paycheck already splits this between accounts.' : change ? `Each paycheck should now send ${parts}. Change those transfers at your bank.` : `Keep it as is, or split it like a paycheck: ${parts}.`}</p>
       <div style={{ display: 'flex', gap: 8 }}>
         {change && <button disabled={busy} style={s.primaryBtn} onClick={() => send(true)}>Update the plan</button>}
         <button disabled={busy} style={change ? { ...s.linkBtn, margin: 0 } : s.secondaryBtn} onClick={() => send(false)}>{change ? 'Keep my plan' : 'Got it'}</button>
