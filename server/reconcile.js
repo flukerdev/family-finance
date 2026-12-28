@@ -50,7 +50,7 @@ export function spotMoves(transfers, txns, used = new Set(), close = false) {
 // The same, for a run of statements at once (oldest first). Each statement first claims transfers made
 // before the next one closed. Then anything still open can claim a later transfer, so a late move
 // checks off the statement it was for, and only that one. Near-miss amounts go last.
-export function spotAcross(statements, txns, within = 90) {
+export function spotAcross(statements, txns, within = 210) {
   const used = new Set();
   const own = i => txns.filter(t => t.date >= statements[i].end && (!statements[i + 1] || t.date < statements[i + 1].end));
   const later = i => txns.filter(t => t.date >= statements[i].end && t.date <= day(statements[i].end, within));
