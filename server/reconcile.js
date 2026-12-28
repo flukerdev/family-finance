@@ -160,6 +160,9 @@ export async function reconcile(supabase, userId, { buildPayoff, today }) {
     bills.push({ name: l.name, date: hit.date, next_due: next });
   }
 
+  // Clear the paid stamp older versions left on statements where someone only tapped a grey circle.
+  must(await supabase.from('payoffs').update({ paid_at: null }).is('statement_amount', null).not('paid_at', 'is', null).select('id'));
+
   // Things one account owed another.
   const owes = [];
   oweUsed(lines).forEach(id => used.add(id));

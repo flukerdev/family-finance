@@ -270,7 +270,7 @@ router.post('/payoff/mark', async (req, res) => {
     const list = marksOf(row).filter(x => x.key !== key).concat(marked ? [{ key, amount: num(amount), on: todayLocal() }] : []);
     const allocations = { ...(row?.allocations || {}), marked: list };
     const saved = row ? await req.supabase.from('payoffs').update({ allocations }).eq('id', row.id)
-      : await req.supabase.from('payoffs').insert({ user_id: req.userId, card_id, period_start, period_end, due_date, allocations });
+      : await req.supabase.from('payoffs').insert({ user_id: req.userId, card_id, period_start, period_end, due_date, allocations, paid_at: null });   // the table stamps new rows as paid unless told not to
     if (saved.error) throw new Error(saved.error.message);
     res.json({ success: true });
   } catch (err) { console.error('POST /api/payoff/mark', err); res.status(500).json({ error: err.message }); }
@@ -308,7 +308,7 @@ router.post('/payoff/route', async (req, res) => {
   const { card_id, period_start, period_end, due_date = null, front = true } = req.body || {};
   if (!card_id || !period_start || !period_end) return res.status(400).json({ error: 'card_id, period_start, period_end required' });
   const { data: existing } = await req.supabase.from('payoffs').select('*').eq('card_id', card_id).eq('period_end', period_end).maybeSingle();
-  if (existing?.paid_at) return res.status(400).json({ error: 'This payoff is already marked paid' });
+  if (existing?.paid_at && existing.statement_amount != null) return res.status(400).json({ error: 'This payoff is already marked paid' });
   const row = { user_id: req.userId, card_id, period_start, period_end, due_date, paid_at: null,
     statement_amount: existing?.statement_amount ?? null, transfers: { front_from: front ? FRONT_FROM : null } };
   const { data, error } = await req.supabase.from('payoffs').upsert(row, { onConflict: 'user_id,card_id,period_end' }).select().single();
@@ -367,7 +367,9 @@ const isPayment = t => Number(t.amount) < 0 && /CREDIT_CARD_PAYMENT|^TRANSFER_IN
 const frontedBy = saved => Array.isArray(saved?.transfers) ? saved.transfers.find(t => t.kind === 'front')?.from || null : saved?.transfers?.front_from || null;
 
 // The saved row for a statement, matched by close date give or take 3 days.
-const savedFor = (rows, end) => rows.filter(p => p.period_end >= addDays(end, -3) && p.period_end <= addDays(end, 3)).sort((a, b) => a.period_end < b.period_end ? 1 : -1)[0] || null;
+// "Paid by hand" always records the amount. A paid date with no amount was only the table's default
+// stamp on a row made for a grey circle, so it does not count.
+const savedFor = (rows, end) => rows.map(p => p.statement_amount == null ? { ...p, paid_at: null } : p).filter(p => p.period_end >= addDays(end, -3) && p.period_end <= addDays(end, 3)).sort((a, b) => a.period_end < b.period_end ? 1 : -1)[0] || null;
 
 const HISTORY = 6;   // statements shown on the bars
 

@@ -123,6 +123,7 @@ ALLOWED_ORIGINS=<extra-cors-origins>  # optional, comma-separated URLs
 - Flip never asks anyone to mark something as done. It watches the bank (`server/reconcile.js`) and updates itself. The only manual override sits under "Something look wrong?".
 - A transfer is checked off only when the money arrived in the right account, and one transaction can only check off one move (`spotAcross`). Paid statements keep showing their moves, so missed ones stay visible.
 - Tapping a circle marks a move as sent (grey, `payoffs.allocations.marked`). It is optional and never counts as money moved: only the bank turns it green. After five days unseen, the row says so.
+- `payoffs.paid_at` defaults to now() in the database. Any insert that is not "this was paid" must send `paid_at: null`, and a paid date with no `statement_amount` never counts as paid.
 - What a shop means is shared between cards, except the two personal buckets: "Mat" learned on Mat's card is ignored on Mara's, and personal picks are saved for that card only (`matchRule`, `/payoff/allocate`).
 - A newly connected card needs a due day before it can be saved. `POST /api/mappings` saves cards first and stops with an error if one fails.
 - Money owed between accounts ("Add money you owe") sits in Also needs you. It is a `flow_lines` row with bucket `owe`, category `from>to`, and the mark in its note as `[sent:date]`. It is never part of the plan, and it closes itself when the bank shows the exact transfer (`spotOwe`). That transfer then can't check off a card statement too.
