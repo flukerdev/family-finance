@@ -51,13 +51,13 @@ export default function AccountMappingUI({ theme, s, authFetch, cards, personNam
         const base = { plaid_account_id: id, plaid_account_name: accounts.find(a => a.account_id === id)?.name || 'Unknown', mapping_mode: m.mode };
         if (m.mode === 'direct') return { ...base, bucket: m.bucket, app_account_type: { person1: 'mat', person2: 'mara' }[m.bucket] || m.bucket };
         if (m.mode === 'primary') return { ...base, app_account_type: 'live' };
-        return { ...base, card_id: m.cardId, card_label: m.cardLabel, paid_from_bucket: m.paidFromBucket, app_account_type: LEGACY_CARDS[m.cardId] ? `${m.cardId}_total` : m.cardId, is_credit_card: true };
+        return { ...base, card_id: m.cardId, card_label: m.cardLabel, paid_from_bucket: m.paidFromBucket, ...(m.dueDay ? { due_day: Number(m.dueDay) } : {}), app_account_type: LEGACY_CARDS[m.cardId] ? `${m.cardId}_total` : m.cardId, is_credit_card: true };
       });
       const r = await authFetch(`${API_URL}/api/mappings`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mappings: rows }) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok || !j.success) throw new Error(j.error);
       onSaved();
-    } catch (e) { console.error(e); setError("Couldn't save. Try again."); setSaving(false); }
+    } catch (e) { console.error(e); setError(/^Add a due day/.test(e.message) ? e.message : "Couldn't save. Try again."); setSaving(false); }
   };
 
   if (error && !accounts) return <div style={{ padding: '0.75rem 0' }}><div role="alert" style={s.error}>{error}</div><button style={s.secondaryBtn} onClick={load}>Try again</button></div>;
@@ -94,6 +94,7 @@ export default function AccountMappingUI({ theme, s, authFetch, cards, personNam
                   <div className="pair">
                     <Field label="Card name" theme={theme}><input style={s.input} value={m.cardLabel} onChange={e => update('cardLabel', e.target.value)} /></Field>
                     <Field label="Paid from" theme={theme}><select style={s.input} value={m.paidFromBucket} onChange={e => update('paidFromBucket', e.target.value)}>{payers.map(([k, label]) => <option key={k} value={k}>{label}</option>)}</select></Field>
+                    <Field label="Due day" theme={theme}><input style={s.input} type="number" inputMode="numeric" min="1" max="31" value={m.dueDay || ''} onChange={e => update('dueDay', e.target.value)} /></Field>
                   </div>
                 )}
               </div>

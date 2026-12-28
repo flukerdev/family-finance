@@ -97,11 +97,13 @@ export function statementWindow(card, today = todayLocal()) {
 // ─── Allocation ──────────────────────────────────────────────────────────────
 const num = v => Math.round((Number(v) || 0) * 100) / 100;
 
-function matchRule(txn, rules, cardId) {
+// "Mat" learned on Mat's card means "personal", so it says nothing about the same shop on Mara's card.
+const otherPerson = { person1: 'person2', person2: 'person1' };
+function matchRule(txn, rules, cardId, payer) {
   const hay = `${txn.merchant_name || ''} ${txn.name || ''}`.toLowerCase();
   // Card-specific rules win over global ones; longer patterns win over shorter.
   const sorted = [...rules]
-    .filter(r => !r.card_id || r.card_id === cardId)
+    .filter(r => r.card_id ? r.card_id === cardId : r.bucket !== otherPerson[payer] || !otherPerson[payer])
     .sort((a, b) => (b.card_id ? 1 : 0) - (a.card_id ? 1 : 0) || b.pattern.length - a.pattern.length || (b.confidence || 0) - (a.confidence || 0));
   return sorted.find(r => hay.includes(r.pattern.toLowerCase())) || null;
 }
@@ -117,7 +119,7 @@ export function allocateTransactions(txns, { rules, overrides, defaultBucket, ca
   return txns.map(t => {
     const override = overrides[t.plaid_transaction_id];
     if (override) return { ...t, bucket: override.bucket, source: 'manual', needs_review: false, note: override.note || null };
-    const rule = matchRule(t, rules, cardId);
+    const rule = matchRule(t, rules, cardId, defaultBucket);
     if (rule) return { ...t, bucket: rule.bucket, source: 'rule', rule_id: rule.id, rule_pattern: rule.pattern, needs_review: !rule.trusted };
     const tally = Object.entries(votes[`${cardId}|${pfc(t)?.detailed}`] || {}).sort((x, y) => y[1] - x[1]);
     const total = tally.reduce((s, [, n]) => s + n, 0);
@@ -153,7 +155,7 @@ async function learn(supabase) {
     votes[key] = votes[key] || {}; votes[key][x.bucket] = (votes[key][x.bucket] || 0) + 1;
   }
   const judged = rules.map(r => {
-    const same = picks.filter(x => (txn[x.plaid_transaction_id]?.hay || '').includes(r.pattern.toLowerCase()));
+    const same = picks.filter(x => x.bucket !== otherPerson[r.bucket] && (txn[x.plaid_transaction_id]?.hay || '').includes(r.pattern.toLowerCase()));
     const agree = same.filter(x => x.bucket === r.bucket).length;
     return { ...r, confidence: Math.max(1, agree), trusted: Math.max(1, agree) > same.length - agree };
   });
@@ -237,11 +239,13 @@ router.post('/payoff/allocate', async (req, res) => {
   let rule = null;
   if (save_rule && !NO_RULE_BUCKETS.includes(bucket)) {
     const { data: txn } = await req.supabase.from('transactions')
-      .select('merchant_name, name').eq('plaid_transaction_id', plaid_transaction_id).maybeSingle();
+      .select('merchant_name, name, app_account_type').eq('plaid_transaction_id', plaid_transaction_id).maybeSingle();
     const pattern = (txn?.merchant_name || txn?.name || '').trim();
     if (pattern.length >= 2) {
+      // Personal means whose card it was, so it is learned for that card only. The rest is shared.
+      const ruleCard = card_id || (otherPerson[bucket] ? String(txn.app_account_type).replace(/_total$/, '') : null);
       const { data } = await req.supabase.from('allocation_rules')
-        .upsert({ user_id: req.userId, pattern, bucket, card_id }, { onConflict: 'user_id,pattern,card_id' })
+        .upsert({ user_id: req.userId, pattern, bucket, card_id: ruleCard }, { onConflict: 'user_id,pattern,card_id' })
         .select().single();
       rule = data;
     }

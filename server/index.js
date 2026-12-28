@@ -553,7 +553,7 @@ app.post('/api/mappings', async (req, res) => {
             label: m.card_label || m.card_id,
             paid_from_bucket: m.paid_from_bucket || null,
             plaid_account_id: m.plaid_account_id,
-            // due_day and statement_close_day are set via POST /api/credit-cards separately
+            ...(m.due_day ? { due_day: Number(m.due_day) } : {}),   // a new card needs one; an existing card keeps its own
           });
         }
       } else {
@@ -562,6 +562,20 @@ app.post('/api/mappings', async (req, res) => {
           return res.status(400).json({ error: `Invalid app_account_type: ${m.app_account_type}` });
         }
       }
+    }
+
+    // Cards first, one at a time: a new card carries a due day and an existing one does not, and
+    // one bad card must stop here with an error instead of leaving charges that belong to no card.
+    const { data: haveCards, error: haveError } = await req.supabase.from('credit_cards').select('card_id');
+    if (haveError) return res.status(500).json({ error: haveError.message });
+    for (const { user_id, card_id, ...card } of creditCardUpserts) {
+      const exists = haveCards.some(c => c.card_id === card_id);
+      if (!exists && !(card.due_day >= 1 && card.due_day <= 31)) return res.status(400).json({ error: `Add a due day for ${card.label}.` });
+      if (!card.paid_from_bucket) card.paid_from_bucket = 'live';
+      const { error: cardError } = exists
+        ? await req.supabase.from('credit_cards').update(card).eq('card_id', card_id)
+        : await req.supabase.from('credit_cards').insert({ user_id, card_id, ...card });
+      if (cardError) { console.error('Error saving card:', cardError); return res.status(500).json({ error: cardError.message }); }
     }
 
     // Delete existing mappings for this user and insert new ones
@@ -577,18 +591,6 @@ app.post('/api/mappings', async (req, res) => {
       if (error) {
         console.error('Error saving mappings:', error);
         return res.status(500).json({ error: error.message });
-      }
-    }
-
-    // Upsert credit card rows if any credit_card-mode mappings were saved
-    if (creditCardUpserts.length > 0) {
-      const { error: ccError } = await req.supabase
-        .from('credit_cards')
-        .upsert(creditCardUpserts, { onConflict: 'user_id,card_id' });
-
-      if (ccError) {
-        console.error('Error upserting credit_cards:', ccError);
-        // Non-fatal: mappings saved, card metadata failed
       }
     }
 
